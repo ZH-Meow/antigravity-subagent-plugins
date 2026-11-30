@@ -444,6 +444,7 @@ export class StateStore {
       const baseId = sanitizeEndpointId(input.id || displayName);
       const usedIds = new Set(current.deletedEndpointIds);
       for (const endpoint of current.customEndpoints) usedIds.add(endpoint.id);
+      for (const provider of this.readCodexToml().providers) usedIds.add(provider.id);
       do {
         finalId = `${baseId}_${crypto.randomBytes(3).toString("hex")}`;
       } while (usedIds.has(finalId));
@@ -894,7 +895,13 @@ export class StateStore {
     this.upsertTask(task, secrets);
   }
 
-  registerTaskStart(task: SubagentTask, secrets: string[], exclusiveSessionId?: string, allowTakeover = false): void {
+  registerTaskStart(
+    task: SubagentTask,
+    secrets: string[],
+    exclusiveSessionId?: string,
+    allowTakeover = false,
+    legacyMigrationPatch?: { taskId: string; patch: Partial<SubagentTask> },
+  ): void {
     withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
       const cleaned = this.markStaleRunningTasks(tasks, secrets);
@@ -912,6 +919,10 @@ export class StateStore {
           throw new Error(`会话 ${exclusiveSessionId} 存在已失去跟踪的失联任务（任务 ID: ${lost[0].taskId}），原后台进程可能仍在运行；请确认原进程已停止后传 allow_takeover: true 显式接管续接`);
         }
         for (const lostTask of lost) lostTask.takenOverByTaskId = task.taskId;
+      }
+      if (legacyMigrationPatch) {
+        const target = tasks.find((existing) => existing.taskId === legacyMigrationPatch.taskId);
+        if (target) Object.assign(target, legacyMigrationPatch.patch);
       }
       tasks.unshift(task);
       this.writeTasks(tasks, secrets);

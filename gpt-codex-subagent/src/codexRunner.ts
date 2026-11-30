@@ -6,6 +6,8 @@ import type { CustomEndpointStored, SandboxMode, SubagentTask } from "./types.js
 import { scrubSecrets } from "./secrets.js";
 import { generateTaskId, type StateStore } from "./state.js";
 
+const INHERIT_LABEL = "继承 CLI";
+
 export interface CodexLaunchSpec {
   command: string;
   baseArgs: string[];
@@ -312,45 +314,62 @@ export async function executeCodexTask(
   const resolvedWorkdir = resolveWorkdir(workdir);
 
   const override = store.readOverride();
-  const { codexDefault, providers: codexProviders } = store.readCodexToml();
-  const providers = store.getAllProviders(codexProviders, override);
-  const effective = store.resolveEffective(override, codexDefault, providers);
-
   const requestedModel = options.model?.trim();
   const requestedProvider = options.provider?.trim();
   const requestedEffort = options.reasoningEffort?.trim();
-  let previousProviderId = previousTask?.providerId;
-  if (previousTask && !requestedProvider && !previousProviderId) {
-    const previousProvider = previousTask.provider;
-    const matches = [...new Set(providers
-      .filter((provider) => provider.id === previousProvider || provider.name === previousProvider)
-      .map((provider) => provider.id))];
-    if (matches.length !== 1) {
-      throw new Error(`旧任务记录（${previousTask.taskId}）缺少稳定提供商 ID，且无法按名称「${previousProvider}」唯一匹配当前接口，请在 codex_resume 中显式传入 provider 参数`);
+  const inheritModel = requestedModel === "inherit";
+  const inheritProvider = requestedProvider === "inherit";
+  const inheritEffort = requestedEffort === "inherit";
+
+  if (isResume && previousTask) {
+    const missingProvider = !requestedProvider && (!previousTask.providerId || previousTask.providerExplicit === undefined);
+    const missingModel = !requestedModel && previousTask.modelExplicit === undefined;
+    const missingEffort = !requestedEffort && previousTask.effortExplicit === undefined;
+    const missingFields: string[] = [];
+    if (missingProvider) missingFields.push(`provider（原记录：${previousTask.provider}）`);
+    if (missingModel) missingFields.push(`model（原记录：${previousTask.model}）`);
+    if (missingEffort) missingFields.push(`reasoning_effort（原记录：${previousTask.reasoningEffort}）`);
+    if (missingFields.length) {
+      throw new Error(`旧任务记录（${previousTask.taskId}）缺少以下字段的来源：${missingFields.join("、")}。请在 codex_resume 中为这些字段传入 "inherit" 沿用 CLI 默认，或传入具体值。确认一次后将永久记住，无需重复确认。`);
     }
-    previousProviderId = matches[0];
   }
-
-  const chosenProvider = requestedProvider || previousProviderId || effective.provider;
-  const customEndpoint = store.findCustomEndpoint(chosenProvider);
-  if (chosenProvider.startsWith("panel_") && !customEndpoint) {
-    throw new Error(`原任务使用的自定义接口（${chosenProvider}）已删除，请在 codex_resume 中显式传入 provider 参数指定新接口`);
-  }
-
-  if (isResume && previousTask && !requestedModel && previousTask.modelExplicit === undefined) {
-    throw new Error(`旧任务记录（${previousTask.taskId}）未记录当时是否显式指定模型（记录显示为 ${previousTask.model}）。请本次在 codex_resume 中传入 model: "inherit"（沿用 CLI 默认）或传入具体模型名（固定模型），后续续接将自动记住您的选择。`);
-  }
-  const inheritModel = isResume && requestedModel === "inherit";
-  const chosenModel = inheritModel ? effective.model : requestedModel || previousTask?.model || effective.model;
-  const chosenEffort = requestedEffort || previousTask?.reasoningEffort || effective.reasoningEffort;
 
   const shouldPassModel = !inheritModel && (Boolean(requestedModel) ||
     (previousTask ? previousTask.modelExplicit === true : override.model !== null));
-  const shouldPassProvider = Boolean(requestedProvider) || (previousTask
-    ? previousTask.providerExplicit !== false || (override.provider !== null && override.provider !== chosenProvider)
-    : override.provider !== null);
-  const shouldPassEffort = Boolean(requestedEffort) ||
-    (previousTask ? previousTask.effortExplicit !== false : override.reasoningEffort !== null);
+  const shouldPassProvider = !inheritProvider && (Boolean(requestedProvider) ||
+    (previousTask ? previousTask.providerExplicit === true : override.provider !== null));
+  const shouldPassEffort = !inheritEffort && (Boolean(requestedEffort) ||
+    (previousTask ? previousTask.effortExplicit === true : override.reasoningEffort !== null));
+
+  const cliModel = requestedModel || previousTask?.model || override.model || "";
+  const cliProviderId = requestedProvider || previousTask?.providerId || override.provider || "";
+  const cliEffort = requestedEffort || previousTask?.reasoningEffort || override.reasoningEffort || "";
+  let customEndpoint: CustomEndpointStored | undefined;
+  let providerSource: SubagentTask["providerSource"] = "inherit";
+  if (shouldPassProvider) {
+    const { providers: codexProviders } = store.readCodexToml();
+    const providers = store.getAllProviders(codexProviders, override);
+    customEndpoint = store.findCustomEndpoint(cliProviderId);
+    const providerInfo = providers.find((provider) => provider.id === cliProviderId);
+    const isDeletedCustom = override.deletedEndpointIds.includes(cliProviderId);
+    if (!customEndpoint) {
+      if (isResume && previousTask && !requestedProvider) {
+        const source = previousTask.providerSource;
+        if (source === "panel" || (isDeletedCustom && source !== "codex" && source !== "builtin")) {
+          throw new Error(`原任务使用的自定义接口（${cliProviderId}）已删除，请在 codex_resume 中显式传入 provider 参数指定新接口`);
+        }
+        if (!providerInfo) {
+          throw new Error(`原任务使用的接口（${cliProviderId}）当前不存在，请在 codex_resume 中显式传入 provider 参数指定新接口`);
+        }
+      } else if (!providerInfo) {
+        if (isDeletedCustom) {
+          throw new Error(`自定义接口（${cliProviderId}）已删除，请重新选择有效的 provider`);
+        }
+        throw new Error(`未找到提供商（${cliProviderId}），请检查 ~/.codex/config.toml 或在面板中配置该接口`);
+      }
+    }
+    providerSource = customEndpoint ? "panel" : (providerInfo?.source ?? "codex");
+  }
 
   const launchSecrets = [
     ...store.knownSecrets(),
@@ -364,10 +383,11 @@ export async function executeCodexTask(
     instanceId: store.instanceId,
     codexSessionId: targetCodexSessionId,
     status: "running",
-    model: chosenModel,
-    provider: customEndpoint ? customEndpoint.name : chosenProvider,
-    providerId: chosenProvider,
-    reasoningEffort: chosenEffort,
+    model: shouldPassModel ? cliModel : INHERIT_LABEL,
+    provider: shouldPassProvider ? (customEndpoint?.name ?? cliProviderId) : INHERIT_LABEL,
+    providerId: shouldPassProvider ? cliProviderId : "inherit",
+    providerSource,
+    reasoningEffort: shouldPassEffort ? cliEffort : INHERIT_LABEL,
     modelExplicit: shouldPassModel,
     providerExplicit: shouldPassProvider,
     effortExplicit: shouldPassEffort,
@@ -378,6 +398,26 @@ export async function executeCodexTask(
     promptPreview: scrubSecrets(options.prompt.trim(), launchSecrets).slice(0, 220),
     startedAt: new Date(startedAtMs).toISOString(),
   };
+
+  let legacyMigrationPatch: { taskId: string; patch: Partial<SubagentTask> } | undefined;
+  if (isResume && previousTask) {
+    const patch: Partial<SubagentTask> = {};
+    if (!previousTask.providerId || previousTask.providerExplicit === undefined) {
+      patch.provider = task.provider;
+      patch.providerId = task.providerId;
+      patch.providerSource = task.providerSource;
+      patch.providerExplicit = shouldPassProvider;
+    }
+    if (previousTask.modelExplicit === undefined) {
+      patch.model = task.model;
+      patch.modelExplicit = shouldPassModel;
+    }
+    if (previousTask.effortExplicit === undefined) {
+      patch.reasoningEffort = task.reasoningEffort;
+      patch.effortExplicit = shouldPassEffort;
+    }
+    if (Object.keys(patch).length) legacyMigrationPatch = { taskId: previousTask.taskId, patch };
+  }
 
   const finish = (
     output: string,
@@ -400,7 +440,7 @@ export async function executeCodexTask(
   };
 
   if (!launchSpec.available) {
-    store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover);
+    store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover, legacyMigrationPatch);
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets));
     const error = "未找到本地 Codex CLI (" + launchSpec.displayHint + ")";
     return finish("", error, -1, error);
@@ -419,20 +459,20 @@ export async function executeCodexTask(
   const args: string[] = [...launchSpec.baseArgs, "exec"];
 
   const appendModelAndProviderFlags = () => {
-    if (shouldPassModel && chosenModel) {
-      args.push("-m", chosenModel);
+    if (shouldPassModel) {
+      args.push("-m", cliModel);
     }
-    if (shouldPassProvider && chosenProvider) {
+    if (shouldPassProvider) {
       if (customEndpoint) {
         appendCustomEndpointConfigArgs(args, customEndpoint, childEnv);
       } else {
-        args.push("-c", `model_provider=${escapeTomlString(chosenProvider)}`);
+        args.push("-c", `model_provider=${escapeTomlString(cliProviderId)}`);
       }
     }
-    if (shouldPassEffort && chosenEffort) {
+    if (shouldPassEffort) {
       args.push(
         "-c",
-        `model_reasoning_effort=${escapeTomlString(chosenEffort)}`,
+        `model_reasoning_effort=${escapeTomlString(cliEffort)}`,
       );
     }
   };
@@ -461,7 +501,7 @@ export async function executeCodexTask(
   }
 
   const timeoutMs = Math.max(30, options.timeoutSec ?? 600) * 1000;
-  store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover);
+  store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover, legacyMigrationPatch);
 
   return await new Promise<RunCodexResult>((resolve, reject) => {
     const launchError = (error: unknown) => "启动 Codex 进程失败: " +

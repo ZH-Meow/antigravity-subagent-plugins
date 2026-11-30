@@ -26,6 +26,10 @@ npm run typecheck
 npm run build
 ```
 
+## 升级提示（v1.3.5）
+
+- 旧版（`<= 1.3.2`）缺少来源字段的任务记录首次通过 `codex_resume` 续接时，会一次性提示确认缺失的 `provider`、`model`、`reasoning_effort`。可传入具体值或 `"inherit"` 沿用 CLI 默认。确认后，选择会同时保存到原记录和新任务，之后用原任务 ID、新任务 ID 或会话 UUID 续接都无需重复确认。
+
 ## 升级提示（v1.3.1）
 
 - 本版本在 `tasks.json` 中新增了独立的 `lost`（已失去跟踪）状态，并将普通清理限定为仅清除 `completed` / `failed` 记录（保留 `running` 与 `lost`，失联记录可核对后单独清理）。

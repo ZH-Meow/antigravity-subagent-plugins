@@ -92,6 +92,7 @@ export interface SubagentTask {
   model: string;
   provider: string;
   providerId?: string;
+  providerSource?: "codex" | "panel" | "builtin" | "inherit";
   reasoningEffort: string;
   modelExplicit?: boolean;
   providerExplicit?: boolean;

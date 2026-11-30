@@ -2,6 +2,12 @@
 
 本仓库完整记录 `gpt-codex-subagent` 与 `claude-code-subagent` 历经多轮实战评测与红队边界测试后的迭代加固历史。
 
+## Round 7 — Codex 来源精准校验、旧任务原子回写迁移与「继承 CLI」准确展示（`gpt-codex-subagent v1.3.5`）
+
+- **彻底移除 `panel_` 前缀误判**：任务新增 `providerSource`（`codex` / `panel` / `builtin` / `inherit`），按真实来源、当前可用列表与删除记录校验；`~/.codex/config.toml` 中真实存在的提供商（如 `panel_corp`）可正常新建与续接，新建自定义接口同时避开 `config.toml` 现有 ID。
+- **杜绝 1.3.1 旧会话静默切接口 & 一次性完整迁移**：移除按显示名匹配接口的逻辑；对 `<= 1.3.2` 缺少 `providerId` 或 `*Explicit` 的旧记录，首次续接一次性提示明确所有未知字段（`provider` / `model` / `reasoning_effort`），确认后原子回写到原旧记录与新任务——此后无论用最初的旧任务 ID、新任务 ID 还是会话 UUID 续接都无需重复确认，也不会强传旧兜底的 `openai` / `medium`。
+- **全面支持 `"inherit"` 并准确展示**：`codex_run` 与 `codex_resume` 的 `model` / `provider` / `reasoning_effort` 均支持 `"inherit"` 沿用 CLI 默认；未传对应 CLI 参数时，任务记录、工具结果与面板统一展示为「继承 CLI」，不再误显示面板覆盖值。
+
 ## Round 6 — 不可复用接口 ID、失联接管闭环与旧记录模型确认（`gpt-codex-subagent v1.3.4` / `claude-code-subagent v1.1.4`）
 
 - **不可复用接口 ID**：两款插件新建自定义接口均分配带随机后缀的不可复用 ID（`panel_<slug>_<6-hex>`）并记录 `deletedEndpointIds`；删除接口后同名重建不再复用旧 ID，续接引用已删接口的旧任务会明确报错要求重新指定 `provider`。

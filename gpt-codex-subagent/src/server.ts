@@ -171,7 +171,7 @@ function startTask(options: RunCodexOptions, waitSec: number): Promise<CallToolR
 
 const server = new McpServer({
   name: "gpt-codex-subagent",
-  version: "1.3.4",
+  version: "1.3.5",
 });
 
 // 1. Register MCP App UI HTML resource
@@ -271,15 +271,15 @@ server.registerTool(
       model: z
         .string()
         .optional()
-        .describe("可选：单次覆盖模型名；留空则使用面板或 Codex 默认模型。"),
+        .describe('可选：指定模型名，或传 "inherit" 沿用 CLI 默认模型。省略时使用面板设置或 CLI 默认。'),
       provider: z
         .string()
         .optional()
-        .describe("可选：单次覆盖 API 提供商 ID；留空则使用面板或 Codex 默认。"),
+        .describe('可选：指定 API 提供商 ID，或传 "inherit" 沿用 CLI 默认提供商。省略时使用面板设置或 CLI 默认。'),
       reasoning_effort: z
-        .enum(["low", "medium", "high", "xhigh", "ultra", "max"])
+        .enum(["inherit", "low", "medium", "high", "xhigh", "ultra", "max"])
         .optional()
-        .describe("可选：单次覆盖推理强度；留空则使用面板或 Codex 默认。"),
+        .describe('可选：指定推理强度，或传 "inherit" 沿用 CLI 默认推理强度。省略时使用面板设置或 CLI 默认。'),
       sandbox: z
         .enum(["read-only", "workspace-write"])
         .optional()
@@ -339,12 +339,12 @@ server.registerTool(
         .min(1)
         .optional()
         .describe("可选：工作目录路径；留空则沿用原任务的工作目录。"),
-      model: z.string().optional().describe('可传 "inherit" 沿用 CLI 默认模型（不传 -m），或传入具体模型名固定模型。'),
-      provider: z.string().optional().describe("可选：单次覆盖提供商。"),
+      model: z.string().optional().describe('可选：指定模型名，或传 "inherit" 沿用 CLI 默认模型。省略时沿用原任务已确认的设置。'),
+      provider: z.string().optional().describe('可选：指定 API 提供商 ID，或传 "inherit" 沿用 CLI 默认提供商。省略时沿用原任务已确认的设置。'),
       reasoning_effort: z
-        .enum(["low", "medium", "high", "xhigh", "ultra", "max"])
+        .enum(["inherit", "low", "medium", "high", "xhigh", "ultra", "max"])
         .optional()
-        .describe("可选：单次覆盖推理强度。"),
+        .describe('可选：指定推理强度，或传 "inherit" 沿用 CLI 默认推理强度。省略时沿用原任务已确认的设置。'),
       timeout_sec: z
         .number()
         .int()
