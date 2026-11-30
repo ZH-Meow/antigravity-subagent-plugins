@@ -1,0 +1,904 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import { parse as parseToml } from "smol-toml";
+import { normalizeBaseUrl } from "./modelFetcher.js";
+import { scrubSecrets } from "./secrets.js";
+import type {
+  CodexDefaultConfig,
+  CustomEndpointStored,
+  CustomEndpointView,
+  EffectiveConfig,
+  ModelCatalogItem,
+  PanelState,
+  ProviderInfo,
+  ReasoningEffort,
+  SharedConfigOverride,
+  SubagentTask,
+} from "./types.js";
+
+const VALID_EFFORTS = new Set<string>([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "ultra",
+  "max",
+]);
+
+const MAX_TASKS = 100;
+const INSTANCE_ID = `${process.pid}_${crypto.randomUUID()}`;
+const LOCK_MAX_AGE_MS = 30_000;
+const LOCK_WAIT_MS = 750;
+const LOCK_BACKOFF = new Int32Array(new SharedArrayBuffer(4));
+const TASK_STATUSES = new Set(["running", "completed", "failed"]);
+
+export function getCodexHome(): string {
+  return process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function readJson<T>(filePath: string): T | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw new Error(`无法读取 ${path.basename(filePath)}（文件不可读或 JSON 无效）`);
+  }
+}
+
+function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    return readJson<T>(filePath) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomic(filePath: string, text: string): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  writeAtomic(filePath, JSON.stringify(data, null, 2));
+}
+
+function ownerIsAlive(instanceId?: string): boolean {
+  const pid = Number(instanceId?.match(/^(\d+)_/)?.[1]);
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function recoverStaleLock(lockPath: string): void {
+  try {
+    const stat = fs.statSync(lockPath);
+    if (Date.now() - stat.mtimeMs < LOCK_MAX_AGE_MS) return;
+    const owner = fs.readFileSync(lockPath, "utf8");
+    if (ownerIsAlive(owner)) return;
+
+    const recoveryPath = `${lockPath}.${stat.mtimeMs}.recovering`;
+    let recovery: number;
+    try {
+      recovery = fs.openSync(recoveryPath, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      recoverStaleLock(recoveryPath);
+      return;
+    }
+    try {
+      fs.writeFileSync(recovery, INSTANCE_ID, "utf8");
+      const current = fs.statSync(lockPath);
+      if (current.mtimeMs === stat.mtimeMs && fs.readFileSync(lockPath, "utf8") === owner) {
+        fs.unlinkSync(lockPath);
+      }
+    } finally {
+      fs.closeSync(recovery);
+      fs.unlinkSync(recoveryPath);
+    }
+  } catch (error) {
+    if (!isMissing(error) && (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+}
+
+function withFileLock<T>(filePath: string, operation: () => T): T {
+  const lockPath = `${filePath}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd: number;
+  for (;;) {
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      recoverStaleLock(lockPath);
+      if (Date.now() >= deadline) throw new Error(`状态文件正被其他实例使用：${path.basename(filePath)}`);
+      Atomics.wait(LOCK_BACKOFF, 0, 0, 10 + Math.floor(Math.random() * 15));
+    }
+  }
+  try {
+    fs.writeFileSync(fd, INSTANCE_ID, "utf8");
+    return operation();
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lockPath);
+  }
+}
+
+export function maskApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= 12) return "****";
+  return `${trimmed.slice(0, 4)}****${trimmed.slice(-3)}`;
+}
+
+export function sanitizeEndpointId(input: string): string {
+  const cleaned = input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (cleaned) {
+    return cleaned.startsWith("panel_") ? cleaned : `panel_${cleaned}`;
+  }
+  return `panel_${crypto.randomBytes(3).toString("hex")}`;
+}
+
+export function generateTaskId(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = [
+    now.getFullYear(),
+    pad(now.getMonth() + 1),
+    pad(now.getDate()),
+    "_",
+    pad(now.getHours()),
+    pad(now.getMinutes()),
+    pad(now.getSeconds()),
+  ].join("");
+  const rand = crypto.randomBytes(3).toString("hex");
+  return `${stamp}_${rand}`;
+}
+
+export class StateStore {
+  readonly instanceId = INSTANCE_ID;
+  private readonly dataDir: string;
+  private readonly configPath: string;
+  private readonly tasksPath: string;
+
+  constructor(dataDir: string) {
+    this.dataDir = path.resolve(dataDir);
+    this.configPath = path.join(this.dataDir, "shared-config.json");
+    this.tasksPath = path.join(this.dataDir, "tasks.json");
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    try {
+      this.cleanupStaleRunningTasks();
+    } catch {
+      console.error("无法清理历史运行状态。任务存储将保留原样，读取或写入错误会由 MCP 工具报告。");
+    }
+  }
+
+  private cleanupStaleRunningTasks(): void {
+    if (!this.readTasks().some((task) => task.status === "running" && !ownerIsAlive(task.instanceId))) return;
+    withFileLock(this.tasksPath, () => {
+      const tasks = this.readTasks();
+      const stale = tasks.filter((task) => task.status === "running" && !ownerIsAlive(task.instanceId));
+      if (stale.length === 0) return;
+
+      const now = Date.now();
+      const secrets = this.knownSecrets();
+      for (const task of stale) {
+        task.status = "failed";
+        task.finishedAt = new Date(now).toISOString();
+        task.durationSec = Math.max(0, (now - Date.parse(task.startedAt)) / 1000);
+        task.error = "负责运行任务的 MCP 进程已退出，任务已中断";
+        task.outputFile = this.taskOutputPath(task.taskId);
+        fs.mkdirSync(path.dirname(task.outputFile), { recursive: true });
+        try {
+          fs.writeFileSync(task.outputFile, scrubSecrets(task.error, secrets), {
+            encoding: "utf8", mode: 0o600, flag: "wx",
+          });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+      }
+      this.writeTasks(tasks, secrets);
+    });
+  }
+
+  readCodexAuthKey(): string | null {
+    const authPath = path.join(getCodexHome(), "auth.json");
+    const parsed = readJsonSafe<Record<string, unknown>>(authPath);
+    if (parsed && typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim()) {
+      return parsed.OPENAI_API_KEY.trim();
+    }
+    return process.env.OPENAI_API_KEY?.trim() || null;
+  }
+
+  knownSecrets(): string[] {
+    const secrets = new Set<string>();
+    const authKey = this.readCodexAuthKey();
+    if (authKey) secrets.add(authKey);
+    if (process.env.OPENAI_API_KEY?.trim()) secrets.add(process.env.OPENAI_API_KEY.trim());
+    try {
+      for (const endpoint of this.readOverride().customEndpoints) {
+        if (endpoint.apiKey.trim()) secrets.add(endpoint.apiKey);
+      }
+    } catch {
+      // Task storage and error reporting remain available if configuration is unreadable.
+    }
+    try {
+      const raw = fs.readFileSync(path.join(getCodexHome(), "config.toml"), "utf8");
+      const config = parseToml(raw);
+      for (const provider of Object.values(config.model_providers ?? {})) {
+        if (!provider || typeof provider !== "object") continue;
+        const settings = provider as Record<string, unknown>;
+        const envKey = typeof settings.env_key === "string" ? process.env[settings.env_key] : undefined;
+        if (envKey?.trim()) secrets.add(envKey);
+        if (typeof settings.experimental_bearer_token === "string") {
+          secrets.add(settings.experimental_bearer_token);
+        }
+      }
+    } catch {
+      // Codex can also run without a config.toml file.
+    }
+    return [...secrets];
+  }
+
+  readOverride(): SharedConfigOverride {
+    const parsed = readJson<Partial<SharedConfigOverride>>(this.configPath);
+    if (parsed !== undefined && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+      throw new Error("shared-config.json 格式无效");
+    }
+    const effort =
+      typeof parsed?.reasoningEffort === "string" &&
+      VALID_EFFORTS.has(parsed.reasoningEffort)
+        ? (parsed.reasoningEffort as ReasoningEffort)
+        : null;
+
+    const endpoints: CustomEndpointStored[] = [];
+    if (Array.isArray(parsed?.customEndpoints)) {
+      for (const raw of parsed.customEndpoints) {
+        if (!raw || typeof raw !== "object") continue;
+        const ep = raw as Partial<CustomEndpointStored>;
+        if (typeof ep.id !== "string" || !ep.id.trim()) continue;
+        if (typeof ep.baseUrl !== "string" || !ep.baseUrl.trim()) continue;
+        let baseUrl: string;
+        try {
+          baseUrl = normalizeBaseUrl(ep.baseUrl);
+        } catch {
+          continue;
+        }
+        if (!baseUrl) continue;
+        endpoints.push({
+          id: ep.id.trim(),
+          name:
+            typeof ep.name === "string" && ep.name.trim()
+              ? ep.name.trim()
+              : ep.id.trim(),
+          baseUrl,
+          apiKey: typeof ep.apiKey === "string" ? ep.apiKey : "",
+          wireApi: "responses",
+          fetchedModels: Array.isArray(ep.fetchedModels)
+            ? ep.fetchedModels.filter(
+                (m): m is string => typeof m === "string" && m.trim().length > 0,
+              )
+            : [],
+          fetchedAt: typeof ep.fetchedAt === "string" ? ep.fetchedAt : null,
+        });
+      }
+    }
+
+    return {
+      model:
+        typeof parsed?.model === "string" && parsed.model.trim()
+          ? parsed.model.trim()
+          : null,
+      provider:
+        typeof parsed?.provider === "string" && parsed.provider.trim()
+          ? parsed.provider.trim()
+          : null,
+      reasoningEffort: effort,
+      customModels: Array.isArray(parsed?.customModels)
+        ? parsed.customModels.filter(
+            (m): m is string => typeof m === "string" && m.trim().length > 0,
+          )
+        : [],
+      customEndpoints: endpoints,
+      updatedAt:
+        typeof parsed?.updatedAt === "string" ? parsed.updatedAt : null,
+    };
+  }
+
+  findCustomEndpoint(id?: string | null): CustomEndpointStored | undefined {
+    if (!id) return undefined;
+    const trimmed = id.trim();
+    return this.readOverride().customEndpoints.find((ep) => ep.id === trimmed);
+  }
+
+  saveCustomEndpoint(input: {
+    id?: string;
+    name?: string;
+    baseUrl: string;
+    apiKey?: string;
+    fetchedModels?: string[];
+    setActive?: boolean;
+  }): CustomEndpointStored {
+    return withFileLock(this.configPath, () => this.saveEndpointLocked(input));
+  }
+
+  private saveEndpointLocked(input: Parameters<StateStore["saveCustomEndpoint"]>[0]): CustomEndpointStored {
+    const current = this.readOverride();
+    const normalizedUrl = normalizeBaseUrl(input.baseUrl);
+    if (!normalizedUrl) {
+      throw new Error("Base URL 不能为空");
+    }
+
+    const existing = input.id
+      ? current.customEndpoints.find((ep) => ep.id === input.id!.trim())
+      : undefined;
+
+    const displayName =
+      input.name?.trim() ||
+      existing?.name ||
+      (() => {
+        try {
+          return new URL(normalizedUrl).host;
+        } catch {
+          return "自定义 ChatGPT";
+        }
+      })();
+
+    const id = existing
+      ? existing.id
+      : sanitizeEndpointId(input.id || displayName);
+
+    // Avoid accidental ID collision when creating new endpoint
+    let finalId = id;
+    if (!existing) {
+      let suffix = 2;
+      while (current.customEndpoints.some((ep) => ep.id === finalId)) {
+        finalId = `${id}_${suffix++}`;
+      }
+    }
+
+    const sameAddress = existing?.baseUrl === normalizedUrl;
+    const nextApiKey = input.apiKey?.trim() || (sameAddress ? existing.apiKey : "");
+
+    const record: CustomEndpointStored = {
+      id: finalId,
+      name: displayName,
+      baseUrl: normalizedUrl,
+      apiKey: nextApiKey,
+      wireApi: "responses",
+      fetchedModels:
+        input.fetchedModels !== undefined
+          ? input.fetchedModels
+          : sameAddress ? existing.fetchedModels : [],
+      fetchedAt:
+        input.fetchedModels !== undefined
+          ? new Date().toISOString()
+          : sameAddress ? existing.fetchedAt : null,
+    };
+
+    const idx = current.customEndpoints.findIndex((ep) => ep.id === finalId);
+    if (idx >= 0) {
+      current.customEndpoints[idx] = record;
+    } else {
+      current.customEndpoints.unshift(record);
+    }
+
+    if (input.setActive) {
+      current.provider = record.id;
+    }
+    current.updatedAt = new Date().toISOString();
+    writeJsonAtomic(this.configPath, current);
+    return record;
+  }
+
+  updateEndpointFetchedModels(expected: CustomEndpointStored, models: string[], resolvedBaseUrl: string): void {
+    withFileLock(this.configPath, () => {
+      const current = this.readOverride();
+      const ep = current.customEndpoints.find((item) => item.id === expected.id);
+      if (!ep || ep.baseUrl !== expected.baseUrl || ep.apiKey !== expected.apiKey) return;
+      ep.baseUrl = resolvedBaseUrl;
+      ep.fetchedModels = models;
+      ep.fetchedAt = new Date().toISOString();
+      current.updatedAt = ep.fetchedAt;
+      writeJsonAtomic(this.configPath, current);
+    });
+  }
+
+  deleteCustomEndpoint(id: string): boolean {
+    return withFileLock(this.configPath, () => this.deleteEndpointLocked(id));
+  }
+
+  private deleteEndpointLocked(id: string): boolean {
+    const current = this.readOverride();
+    const before = current.customEndpoints.length;
+    current.customEndpoints = current.customEndpoints.filter(
+      (ep) => ep.id !== id,
+    );
+    if (current.customEndpoints.length === before) return false;
+    if (current.provider === id) {
+      current.provider = null;
+    }
+    current.updatedAt = new Date().toISOString();
+    writeJsonAtomic(this.configPath, current);
+    return true;
+  }
+
+  updateOverride(patch: {
+    model?: string | null;
+    provider?: string | null;
+    reasoningEffort?: string | null;
+    addCustomModel?: string;
+  }): SharedConfigOverride {
+    return withFileLock(this.configPath, () => this.updateOverrideLocked(patch));
+  }
+
+  private updateOverrideLocked(patch: Parameters<StateStore["updateOverride"]>[0]): SharedConfigOverride {
+    const current = this.readOverride();
+    if (patch.model !== undefined) {
+      const m = patch.model ? patch.model.trim() : null;
+      current.model = m || null;
+      if (m && !current.customModels.includes(m)) {
+        current.customModels = [m, ...current.customModels].slice(0, 30);
+      }
+    }
+    if (patch.addCustomModel && patch.addCustomModel.trim()) {
+      const cm = patch.addCustomModel.trim();
+      if (!current.customModels.includes(cm)) {
+        current.customModels = [cm, ...current.customModels].slice(0, 30);
+      }
+    }
+    if (patch.provider !== undefined) {
+      const p = patch.provider ? patch.provider.trim() : null;
+      current.provider = p && p !== "codex_default" ? p : null;
+    }
+    if (patch.reasoningEffort !== undefined) {
+      const e = patch.reasoningEffort ? patch.reasoningEffort.trim() : null;
+      if (!e || e === "inherit" || e === "codex_default") {
+        current.reasoningEffort = null;
+      } else if (VALID_EFFORTS.has(e)) {
+        current.reasoningEffort = e as ReasoningEffort;
+      }
+    }
+    current.updatedAt = new Date().toISOString();
+    writeJsonAtomic(this.configPath, current);
+    return current;
+  }
+
+  resetOverride(): SharedConfigOverride {
+    return withFileLock(this.configPath, () => this.resetOverrideLocked());
+  }
+
+  private resetOverrideLocked(): SharedConfigOverride {
+    const current = this.readOverride();
+    const next: SharedConfigOverride = {
+      model: null,
+      provider: null,
+      reasoningEffort: null,
+      customModels: current.customModels,
+      customEndpoints: current.customEndpoints,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(this.configPath, next);
+    return next;
+  }
+
+  readCodexToml(): {
+    codexDefault: CodexDefaultConfig;
+    providers: ProviderInfo[];
+  } {
+    const codexConfigPath = path.join(getCodexHome(), "config.toml");
+    const codexDefault: CodexDefaultConfig = {
+      model: null,
+      provider: null,
+      reasoningEffort: null,
+      configPath: codexConfigPath,
+      configExists: false,
+    };
+    const providers: ProviderInfo[] = [];
+
+    try {
+      if (fs.existsSync(codexConfigPath)) {
+        codexDefault.configExists = true;
+        const raw = fs.readFileSync(codexConfigPath, "utf8");
+        const parsed = parseToml(raw) as Record<string, unknown>;
+        if (typeof parsed.model === "string" && parsed.model.trim()) {
+          codexDefault.model = parsed.model.trim();
+        }
+        if (
+          typeof parsed.model_provider === "string" &&
+          parsed.model_provider.trim()
+        ) {
+          codexDefault.provider = parsed.model_provider.trim();
+        }
+        if (
+          typeof parsed.model_reasoning_effort === "string" &&
+          parsed.model_reasoning_effort.trim()
+        ) {
+          codexDefault.reasoningEffort = parsed.model_reasoning_effort.trim();
+        }
+
+        const mp = parsed.model_providers as
+          | Record<string, Record<string, unknown>>
+          | undefined;
+        if (mp && typeof mp === "object") {
+          for (const [id, cfg] of Object.entries(mp)) {
+            if (!cfg || typeof cfg !== "object") continue;
+            providers.push({
+              id,
+              name: typeof cfg.name === "string" ? cfg.name : id,
+              wireApi: "responses",
+              baseUrl:
+                typeof cfg.base_url === "string" ? cfg.base_url : undefined,
+              isCodexDefault: codexDefault.provider === id,
+              source: "codex",
+            });
+          }
+        }
+      }
+    } catch {
+      // Fall back gracefully if config.toml has syntax issues
+    }
+
+    if (!providers.some((p) => p.id === "openai")) {
+      providers.push({
+        id: "openai",
+        name: "openai (官方默认)",
+        wireApi: "responses",
+        baseUrl: "https://api.openai.com/v1",
+        isCodexDefault: !codexDefault.provider || codexDefault.provider === "openai",
+        source: "builtin",
+      });
+    }
+
+    return { codexDefault, providers };
+  }
+
+  getAllProviders(
+    codexProviders: ProviderInfo[],
+    override: SharedConfigOverride,
+  ): ProviderInfo[] {
+    const panelProviders: ProviderInfo[] = override.customEndpoints.map((ep) => ({
+      id: ep.id,
+      name: ep.name,
+      wireApi: ep.wireApi,
+      baseUrl: ep.baseUrl,
+      isCodexDefault: false,
+      source: "panel",
+      hasApiKey: Boolean(ep.apiKey),
+    }));
+    return [...panelProviders, ...codexProviders];
+  }
+
+  readModelCatalog(
+    codexDefault: CodexDefaultConfig,
+    override: SharedConfigOverride,
+    effectiveProviderId: string,
+  ): ModelCatalogItem[] {
+    const codexHome = getCodexHome();
+    const seen = new Map<string, ModelCatalogItem>();
+
+    const addModel = (item: ModelCatalogItem) => {
+      const slug = item.slug.trim();
+      if (!slug) return;
+      if (!seen.has(slug)) {
+        seen.set(slug, { ...item, slug });
+      }
+    };
+
+    // 1. Prioritize live-fetched models from the currently active custom endpoint
+    const activeEndpoint = override.customEndpoints.find(
+      (ep) => ep.id === effectiveProviderId,
+    );
+    if (activeEndpoint && activeEndpoint.fetchedModels.length > 0) {
+      for (const m of activeEndpoint.fetchedModels) {
+        addModel({
+          slug: m,
+          displayName: m,
+          description: `来自接口「${activeEndpoint.name}」(${activeEndpoint.baseUrl})`,
+          source: "fetched",
+        });
+      }
+    }
+
+    // 2. Also include fetched models from any other custom endpoint if active one has none
+    for (const ep of override.customEndpoints) {
+      if (ep.id === effectiveProviderId) continue;
+      for (const m of ep.fetchedModels) {
+        addModel({
+          slug: m,
+          displayName: m,
+          description: `已缓存自「${ep.name}」`,
+          source: "fetched",
+        });
+      }
+    }
+
+    // 3. Ensure codex config.toml default model is visible
+    if (codexDefault.model) {
+      addModel({
+        slug: codexDefault.model,
+        displayName: codexDefault.model,
+        description: "当前 Codex config.toml 默认模型",
+        defaultReasoningLevel: codexDefault.reasoningEffort ?? "medium",
+        source: "config",
+      });
+    }
+
+    // 4. Local Codex caches
+    const readCatalogFile = (
+      filePath: string,
+      source: "cache" | "cc-switch",
+    ) => {
+      const data = readJsonSafe<unknown>(filePath);
+      const list = Array.isArray(data)
+        ? data
+        : data &&
+            typeof data === "object" &&
+            Array.isArray((data as { models?: unknown[] }).models)
+          ? (data as { models: unknown[] }).models
+          : [];
+
+      for (const entry of list) {
+        if (!entry || typeof entry !== "object") continue;
+        const m = entry as Record<string, unknown>;
+        if (m.visibility === "hide") continue;
+        const slug =
+          typeof m.slug === "string"
+            ? m.slug
+            : typeof m.id === "string"
+              ? m.id
+              : "";
+        if (!slug) continue;
+        const supportedRaw = Array.isArray(m.supported_reasoning_levels)
+          ? m.supported_reasoning_levels
+          : [];
+        const supported = supportedRaw
+          .map((x) => {
+            if (typeof x === "string") return x;
+            if (x && typeof x === "object" && "effort" in x) {
+              return String((x as { effort: unknown }).effort);
+            }
+            return "";
+          })
+          .filter(Boolean);
+
+        addModel({
+          slug,
+          displayName:
+            typeof m.display_name === "string" && m.display_name.trim()
+              ? m.display_name.trim()
+              : slug,
+          description:
+            typeof m.description === "string" && m.description.trim()
+              ? m.description.trim()
+              : "Codex agentic coding model.",
+          defaultReasoningLevel:
+            typeof m.default_reasoning_level === "string"
+              ? m.default_reasoning_level
+              : undefined,
+          supportedReasoningLevels: supported.length ? supported : undefined,
+          source,
+        });
+      }
+    };
+
+    readCatalogFile(path.join(codexHome, "models_cache.json"), "cache");
+    readCatalogFile(
+      path.join(codexHome, "cc-switch-model-catalog.json"),
+      "cc-switch",
+    );
+
+    // 5. User-saved custom models
+    for (const cm of override.customModels) {
+      addModel({
+        slug: cm,
+        displayName: cm,
+        description: "自定义模型",
+        defaultReasoningLevel: "medium",
+        source: "custom",
+      });
+    }
+
+    if (override.model) {
+      addModel({
+        slug: override.model,
+        displayName: override.model,
+        description: "面板覆盖模型",
+        defaultReasoningLevel: "medium",
+        source: "custom",
+      });
+    }
+
+    return Array.from(seen.values());
+  }
+
+  resolveEffective(
+    override: SharedConfigOverride,
+    codexDefault: CodexDefaultConfig,
+    providers: ProviderInfo[],
+  ): EffectiveConfig {
+    const model = override.model || codexDefault.model || "gpt-5.5";
+    const provider = override.provider || codexDefault.provider || "openai";
+    const reasoningEffort =
+      override.reasoningEffort || codexDefault.reasoningEffort || "medium";
+    const providerObj = providers.find((p) => p.id === provider);
+    const wireApi = providerObj?.wireApi || "responses";
+
+    const modelOverridden = Boolean(override.model);
+    const providerOverridden = Boolean(override.provider);
+    const effortOverridden = Boolean(override.reasoningEffort);
+
+    return {
+      model,
+      provider,
+      providerDisplayName: providerObj?.name || provider,
+      providerSource: providerObj?.source || "codex",
+      baseUrl: providerObj?.baseUrl,
+      wireApi,
+      reasoningEffort,
+      modelOverridden,
+      providerOverridden,
+      effortOverridden,
+      isOverridden: modelOverridden || providerOverridden || effortOverridden,
+    };
+  }
+
+  readTasks(): SubagentTask[] {
+    const parsed = readJson<SubagentTask[]>(this.tasksPath);
+    if (parsed === undefined) return [];
+    if (!Array.isArray(parsed) || parsed.some((task) =>
+      !task || typeof task.taskId !== "string" || !/^[\w-]+$/.test(task.taskId) ||
+      !TASK_STATUSES.has(task.status) || typeof task.startedAt !== "string" ||
+      !Number.isFinite(Date.parse(task.startedAt)) ||
+      (task.instanceId !== undefined && typeof task.instanceId !== "string")
+    )) {
+      throw new Error("tasks.json 包含无效的任务记录");
+    }
+    return parsed;
+  }
+
+  sanitizeTask(task: SubagentTask, secrets: string[]): SubagentTask {
+    const safe = { ...task };
+    const fields = ["model", "provider", "reasoningEffort", "workdir", "promptPreview", "summary", "error", "codexSessionId", "parentSessionId"] as const;
+    for (const field of fields) {
+      if (typeof safe[field] === "string") safe[field] = scrubSecrets(safe[field], secrets);
+    }
+    return safe;
+  }
+
+  findTaskById(taskId: string): SubagentTask | undefined {
+    const task = this.readTasks().find((entry) => entry.taskId === taskId);
+    if (task?.status !== "running" || ownerIsAlive(task.instanceId)) return task;
+    this.cleanupStaleRunningTasks();
+    return this.readTasks().find((entry) => entry.taskId === taskId);
+  }
+
+  private writeTasks(tasks: SubagentTask[], secrets: string[]): void {
+    writeJsonAtomic(this.tasksPath, tasks.map((task) => this.sanitizeTask(task, secrets)));
+  }
+
+  private taskOutputPath(taskId: string): string {
+    if (!/^[\w-]+$/.test(taskId)) throw new Error("任务 ID 格式无效");
+    return path.join(this.dataDir, "outputs", `${taskId}.txt`);
+  }
+
+  readTaskOutput(taskId: string): string | undefined {
+    try {
+      return fs.readFileSync(this.taskOutputPath(taskId), "utf8");
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw error;
+    }
+  }
+
+  finishTask(task: SubagentTask, output: string, secrets = this.knownSecrets()): void {
+    const outputFile = this.taskOutputPath(task.taskId);
+    writeAtomic(outputFile, scrubSecrets(output, secrets));
+    task.outputFile = outputFile;
+    this.upsertTask(task, secrets);
+  }
+
+  upsertTask(task: SubagentTask, secrets = this.knownSecrets()): void {
+    withFileLock(this.tasksPath, () => {
+      const tasks = this.readTasks();
+      const idx = tasks.findIndex((existing) => existing.taskId === task.taskId);
+      if (idx >= 0) tasks[idx] = task;
+      else tasks.unshift(task);
+      this.writeTasks(tasks, secrets);
+    });
+  }
+
+  findTaskByAnyId(id: string): SubagentTask | undefined {
+    const trimmed = id.trim();
+    const tasks = this.readTasks();
+    return tasks.find(
+      (t) => t.taskId === trimmed || t.codexSessionId === trimmed,
+    );
+  }
+
+  clearFinishedTasks(): number {
+    return withFileLock(this.tasksPath, () => {
+      const tasks = this.readTasks();
+      const remaining = tasks.filter((task) => task.status === "running");
+      this.writeTasks(remaining, this.knownSecrets());
+      return tasks.length - remaining.length;
+    });
+  }
+
+  buildPanelState(codexAvailable: boolean, codexBinaryHint: string): PanelState {
+    const override = this.readOverride();
+    const { codexDefault, providers: codexProviders } = this.readCodexToml();
+    const providers = this.getAllProviders(codexProviders, override);
+    const effective = this.resolveEffective(override, codexDefault, providers);
+    const models = this.readModelCatalog(
+      codexDefault,
+      override,
+      effective.provider,
+    );
+    const secrets = this.knownSecrets();
+    const tasks = this.readTasks().slice(0, MAX_TASKS).map((task) => {
+      const t = this.sanitizeTask(task, secrets);
+      if (t.status === "running") {
+        const elapsed = Math.max(
+          0,
+          (Date.now() - Date.parse(t.startedAt)) / 1000,
+        );
+        return { ...t, durationSec: Number(elapsed.toFixed(1)) };
+      }
+      return t;
+    });
+
+    const customEndpoints: CustomEndpointView[] = override.customEndpoints.map(
+      (ep) => ({
+        id: ep.id,
+        name: ep.name,
+        baseUrl: ep.baseUrl,
+        hasApiKey: Boolean(ep.apiKey),
+        apiKeyMasked: maskApiKey(ep.apiKey),
+        wireApi: ep.wireApi,
+        fetchedModels: ep.fetchedModels,
+        fetchedAt: ep.fetchedAt,
+      }),
+    );
+
+    return {
+      effective,
+      override: {
+        model: override.model,
+        provider: override.provider,
+        reasoningEffort: override.reasoningEffort,
+        customModels: override.customModels,
+        updatedAt: override.updatedAt,
+      },
+      customEndpoints,
+      codexDefault,
+      providers,
+      models,
+      tasks,
+      codexAvailable,
+      codexBinaryHint,
+      serverTime: new Date().toISOString(),
+    };
+  }
+}

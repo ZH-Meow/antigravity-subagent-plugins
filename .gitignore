@@ -1,0 +1,8 @@
+# Dependencies & local runtime data
+node_modules/
+.data/
+.omc/
+.omx/
+*.log
+.DS_Store
+Thumbs.db

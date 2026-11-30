@@ -1,0 +1,12 @@
+{
+  "name": "gpt-codex-subagent",
+  "displayName": "GPT 子代理 (Codex)",
+  "version": "1.2.0",
+  "description": "调用本地 Codex CLI 作为 GPT 编程子代理，将代码编写外包给 GPT，并在侧边栏提供可视化模型切换与子代理任务监控面板。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 GPT 子代理模型面板，查看当前生效模型和历史任务",
+    "查看当前 GPT 子代理配置，并把新建模块的编码任务派发给 Codex 子代理",
+    "用刚才的 Codex 会话 ID 继续优化实现并由 Gemini 跑测试验收"
+  ]
+}
