@@ -1,8 +1,8 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { generateTaskId, type StateStore, type TaskRecord } from "./state.js";
+import { generateTaskId, resolveEndpointSecret, type StateStore, type TaskRecord } from "./state.js";
 import { scrubSecrets } from "./secrets.js";
 import type { ClaudePermissionMode } from "./types.js";
 
@@ -43,7 +43,7 @@ export function detectClaudeBinary(): { command: string; displayHint: string; av
 }
 
 export interface RunningTaskControl {
-  cancel: (reason?: string) => void;
+  cancel: (reason?: string) => boolean;
   getRecentActivity: () => string[];
 }
 
@@ -74,6 +74,15 @@ function validateWorkdir(workdir: string | undefined): string {
   return resolved;
 }
 
+function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    return process.kill(-pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
+  }
+}
+
 export async function executeClaudeTask(
   store: StateStore,
   launchSpec: ReturnType<typeof detectClaudeBinary>,
@@ -98,33 +107,64 @@ export async function executeClaudeTask(
   const endpoint = provider === "settings_default" ? undefined : store.findCustomEndpoint(provider);
   if (provider !== "settings_default" && !endpoint) throw new Error("找不到指定的接口");
   const env = { ...process.env };
+  const endpointSecret = endpoint ? resolveEndpointSecret(endpoint) : "";
+  const taskId = generateTaskId();
+  const settingsEnv: Record<string, string> = {};
+  let overrideSettingsFile: string | undefined;
   if (endpoint) {
     env.ANTHROPIC_BASE_URL = endpoint.baseUrl;
+    settingsEnv.ANTHROPIC_BASE_URL = endpoint.baseUrl;
     if (endpoint.authMode === "api_key") {
-      env.ANTHROPIC_API_KEY = endpoint.apiKey;
+      env.ANTHROPIC_API_KEY = endpointSecret;
       delete env.ANTHROPIC_AUTH_TOKEN;
+      settingsEnv.ANTHROPIC_API_KEY = endpointSecret;
+      settingsEnv.ANTHROPIC_AUTH_TOKEN = "";
     } else {
-      env.ANTHROPIC_AUTH_TOKEN = endpoint.apiKey;
+      env.ANTHROPIC_AUTH_TOKEN = endpointSecret;
       delete env.ANTHROPIC_API_KEY;
+      settingsEnv.ANTHROPIC_AUTH_TOKEN = endpointSecret;
+      settingsEnv.ANTHROPIC_API_KEY = "";
     }
+    overrideSettingsFile = path.join(store.tmpDir, `settings-${process.pid}-${taskId}.json`);
+  }
+  function cleanupSettings(): void {
+    if (!overrideSettingsFile) return;
+    try {
+      fs.rmSync(overrideSettingsFile, { force: true });
+    } catch {
+      return;
+    }
+    overrideSettingsFile = undefined;
+    process.off("exit", cleanupSettings);
   }
 
   const args = ["-p", "--output-format", "stream-json", "--verbose"];
+  if (overrideSettingsFile) args.push("--settings", overrideSettingsFile);
   if (sessionId) args.push("--resume", sessionId);
   if (model) args.push("--model", model);
   if (effort) args.push("--effort", effort);
   args.push("--permission-mode", permissionMode);
 
   const secrets = store.knownSecrets();
+  if (endpointSecret) secrets.push(endpointSecret);
   const clean = (value: string) => scrubSecrets(value, secrets);
   const task: TaskRecord = {
-    taskId: generateTaskId(), claudeSessionId: sessionId, status: "running",
+    taskId, instanceId: store.instanceId, claudeSessionId: sessionId, status: "running",
     model, provider, effort, permissionMode, isResume: Boolean(sessionId), parentSessionId: sessionId,
     workdir, promptPreview: clean(options.prompt).slice(0, 240), startedAt: new Date().toISOString(),
   };
-  store.recordTaskStart(store.sanitizeTask(task, secrets));
-
-  const child = spawn(launchSpec.command, args, { cwd: workdir, env, shell: false, windowsHide: true });
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    if (overrideSettingsFile) {
+      process.once("exit", cleanupSettings);
+      fs.writeFileSync(overrideSettingsFile, JSON.stringify({ env: settingsEnv }), { mode: 0o600 });
+    }
+    store.recordTaskStart(store.sanitizeTask(task, secrets));
+    child = spawn(launchSpec.command, args, { cwd: workdir, env, shell: false, windowsHide: true, detached: !WINDOWS });
+  } catch (error) {
+    cleanupSettings();
+    throw error;
+  }
   const recentActivity: string[] = [];
   const assistantText: string[] = [];
   let result: string | undefined;
@@ -132,36 +172,46 @@ export async function executeClaudeTask(
   let processError: string | undefined;
   let stderr = "";
   let stopReason: string | undefined;
-  let forceKill: NodeJS.Timeout | undefined;
+  let wasCancelled = false;
+  let forceKill: Promise<void> | undefined;
   const activity = (kind: string, value: string) => {
     recentActivity.push(`[${kind}] ${clean(value).replace(/\s+/g, " ").slice(0, 120)}`);
     if (recentActivity.length > 12) recentActivity.shift();
   };
   const stop = (reason: string, cancelled: boolean) => {
-    if (stopReason || child.exitCode !== null || child.signalCode !== null) return;
-    stopReason = clean(reason);
-    if (cancelled) {
-      task.cancelled = true;
-      store.recordTaskStart(store.sanitizeTask(task, secrets));
-    }
-    if (!child.pid) return;
-    if (WINDOWS) {
-      const killer = spawn(path.join(SYSTEM32, "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], {
+    if (stopReason !== undefined) return true;
+    const pid = child.pid;
+    if (!pid || child.exitCode !== null || child.signalCode !== null) return false;
+    if (!WINDOWS) {
+      if (!signalGroup(pid, "SIGTERM")) return false;
+      forceKill = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          try {
+            signalGroup(pid, "SIGKILL");
+          } catch (error) {
+            processError = String(error);
+          } finally {
+            resolve();
+          }
+        }, 2_500);
+      });
+    } else {
+      const killer = spawn(path.join(SYSTEM32, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
         shell: false, windowsHide: true, stdio: "ignore",
       });
       killer.on("error", () => child.kill());
       killer.on("exit", (code) => { if (code !== 0) child.kill(); });
-    } else {
-      child.kill("SIGTERM");
-      forceKill = setTimeout(() => child.kill("SIGKILL"), 2_000);
-      forceKill.unref();
     }
+    stopReason = clean(reason);
+    wasCancelled = cancelled;
+    return true;
   };
 
   child.on("error", (error) => { processError = error.message; });
   child.stdin.on("error", (error) => { processError ??= error.message; });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-8_192); });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  lines.once("line", cleanupSettings);
   lines.on("line", (line) => {
     if (!line.startsWith("{")) return;
     let event;
@@ -189,11 +239,23 @@ export async function executeClaudeTask(
   });
 
   const closed = new Promise<number | null>((resolve) => {
-    child.once("close", resolve);
-    child.once("error", () => resolve(null));
+    child.once("close", (code) => {
+      cleanupSettings();
+      resolve(code);
+    });
+    child.once("error", () => {
+      cleanupSettings();
+      resolve(null);
+    });
   });
   const timeout = options.timeoutSec === undefined ? undefined : setTimeout(
-    () => stop(`任务超过 ${options.timeoutSec} 秒`, false), options.timeoutSec * 1_000,
+    () => {
+      try {
+        stop(`任务超过 ${options.timeoutSec} 秒`, false);
+      } catch (error) {
+        processError = String(error);
+      }
+    }, options.timeoutSec * 1_000,
   );
   options.onTaskStarted?.(task, {
     cancel: (reason) => stop(reason?.trim() || "任务已取消", true),
@@ -203,13 +265,13 @@ export async function executeClaudeTask(
   child.stdin.end();
   const exitCode = await closed;
   clearTimeout(timeout);
-  clearTimeout(forceKill);
+  await forceKill;
   const output = result?.trim() ? result : assistantText.join("\n\n");
-  const failure = stopReason ?? (resultError || exitCode !== 0
+  const failure = stopReason ?? (processError || resultError || exitCode !== 0
     ? processError ?? (stderr.trim() || result || `Claude Code 退出 (${exitCode ?? "signal"})`)
     : undefined);
   const finished = store.recordTaskFinish(store.sanitizeTask({
-    ...task, status: failure ? "failed" : "completed", exitCode,
+    ...task, status: failure ? "failed" : "completed", exitCode, cancelled: wasCancelled || undefined,
     finishedAt: new Date().toISOString(), durationSec: Math.round(((Date.now() - Date.parse(task.startedAt)) / 1_000) * 10) / 10,
     summary: clean(output).slice(0, 500), error: failure,
   }, secrets), output, secrets);

@@ -12,6 +12,7 @@
 
 3. **反过度防御与途中急刹纠偏**
    - 派发任务时要求保持代码简洁直接（KISS），禁止堆砌冗余防御代码或反复自检磨洋工，写完尽快交卷由 Gemini 统一验收。
-   - 优先使用较短的 `wait_sec`（60–90 秒），收到 `status: "running"` 时检查 `recentActivity`；一旦发现偏题或过度工程化，立刻调用 `claude_cancel({ task_id })` 叫停，再用 `claude_resume`（传入保留的 `claudeSessionId`）纠偏。
+   - `wait_sec` 支持 0–150 秒。推荐用 `wait_sec: 0` 立即派发多路并行任务，再用 `claude_wait` 按任务 ID 等待。收到 `status: "running"` 时检查 `recentActivity`。一旦发现偏题或过度工程化，立刻调用 `claude_cancel({ task_id })` 叫停，再用 `claude_resume`（传入保留的 `claudeSessionId`）纠偏。
+   - 收到 `status: "lost"` 时，任务已失去跟踪，后台子进程是否停止仍未知。
    - 默认**不要**在参数中硬编码 `model`、`provider`、`effort` 或 `permission_mode`，让服务端自动读取「Claude Code 子代理」面板中的共享配置（用户明确指定按次覆盖时除外）。
    - 用户要求打开 Claude Code 配置面板或切换模型时，调用 `open_claude_panel`。

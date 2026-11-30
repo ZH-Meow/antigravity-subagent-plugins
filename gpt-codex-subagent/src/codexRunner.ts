@@ -103,7 +103,7 @@ export function detectCodexBinary(): CodexLaunchSpec {
 }
 
 export interface RunningTaskControl {
-  cancel: (reason?: string) => void;
+  cancel: (reason?: string) => boolean;
   getRecentActivity: () => string[];
 }
 
@@ -266,7 +266,12 @@ function appendCustomEndpointConfigArgs(
   args.push("-c", `${prefix}.name=${escapeTomlString(ep.name)}`);
   args.push("-c", `${prefix}.base_url=${escapeTomlString(ep.baseUrl)}`);
   args.push("-c", `${prefix}.wire_api=${escapeTomlString(ep.wireApi)}`);
-  if (ep.apiKey && ep.apiKey.trim()) {
+  if (ep.apiKeyEnv) {
+    if (!process.env[ep.apiKeyEnv]?.trim()) {
+      throw new Error(`接口 ${ep.name} 缺少凭证：请设置环境变量 ${ep.apiKeyEnv}`);
+    }
+    args.push("-c", `${prefix}.env_key=${escapeTomlString(ep.apiKeyEnv)}`);
+  } else if (ep.apiKey && ep.apiKey.trim()) {
     args.push("-c", `${prefix}.env_key="GPT_CODEX_PANEL_API_KEY"`);
     childEnv.GPT_CODEX_PANEL_API_KEY = ep.apiKey.trim();
   }
@@ -368,9 +373,8 @@ export async function executeCodexTask(
     return { ok, task: store.sanitizeTask(task, secrets), output: safeOutput, stderr: safeStderr, exitCode: code };
   };
 
-  store.upsertTask(task, launchSecrets);
-
   if (!launchSpec.available) {
+    store.upsertTask(task, launchSecrets);
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets));
     const error = "未找到本地 Codex CLI (" + launchSpec.displayHint + ")";
     return finish("", error, -1, error);
@@ -429,6 +433,7 @@ export async function executeCodexTask(
   }
 
   const timeoutMs = Math.max(30, options.timeoutSec ?? 600) * 1000;
+  store.upsertTask(task, launchSecrets);
 
   return await new Promise<RunCodexResult>((resolve, reject) => {
     const launchError = (error: unknown) => "启动 Codex 进程失败: " +
@@ -439,6 +444,7 @@ export async function executeCodexTask(
         cwd: resolvedWorkdir,
         shell: false,
         windowsHide: true,
+        detached: process.platform !== "win32",
         env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -458,15 +464,19 @@ export async function executeCodexTask(
     let timedOut = false;
     let cancelReason: string | undefined;
     let settled = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let terminating = false;
+    let groupTermination: Promise<void> | undefined;
 
     const killChild = (signal: NodeJS.Signals) => {
       if (!settled && child.exitCode === null && child.signalCode === null) child.kill(signal);
     };
 
     const terminateTree = () => {
-      if (process.platform === "win32" && child.pid !== undefined) {
-        const killer = spawn(windowsSystemExecutable("taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], {
+      const pid = child.pid;
+      if (terminating || pid === undefined) return;
+      terminating = true;
+      if (process.platform === "win32") {
+        const killer = spawn(windowsSystemExecutable("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
           shell: false,
           windowsHide: true,
           stdio: "ignore",
@@ -476,16 +486,31 @@ export async function executeCodexTask(
           if (code !== 0) killChild("SIGKILL");
         });
       } else {
-        killChild("SIGTERM");
-        killTimer = setTimeout(() => killChild("SIGKILL"), 3000);
+        const signalGroup = (signal: NodeJS.Signals) => {
+          try {
+            process.kill(-pid, signal);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") rawStderr += "\n" + String(error);
+          }
+        };
+        signalGroup("SIGTERM");
+        groupTermination = new Promise((resolveGroup) => {
+          setTimeout(() => {
+            signalGroup("SIGKILL");
+            resolveGroup();
+          }, 3000);
+        });
       }
     };
 
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets), {
       cancel: (reason?: string) => {
-        if (settled || cancelReason) return;
+        if (settled || child.pid === undefined) return false;
+        if (cancelReason) return true;
+        if (!terminating && (child.exitCode !== null || child.signalCode !== null)) return false;
         cancelReason = reason?.trim() || "已被中途叫停以便纠偏";
         terminateTree();
+        return true;
       },
       getRecentActivity: () => [...recentActivity],
     });
@@ -542,7 +567,6 @@ export async function executeCodexTask(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      clearTimeout(killTimer);
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
 
       let lastMessage = "";
@@ -565,7 +589,14 @@ export async function executeCodexTask(
     };
 
     child.on("error", (error) => settle(-1, launchError(error)));
-    child.on("close", (code) => settle(code));
+    child.on("close", (code) => {
+      if (groupTermination) {
+        clearTimeout(timer);
+        void groupTermination.then(() => settle(code)).catch(reject);
+      } else {
+        settle(code);
+      }
+    });
     child.stdin.on("error", () => {});
 
     child.stdin.end(options.prompt.endsWith("\n") ? options.prompt : options.prompt + "\n");

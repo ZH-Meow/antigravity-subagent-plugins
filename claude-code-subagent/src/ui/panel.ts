@@ -3,7 +3,7 @@ import type {
   ClaudeEffortLevel, ClaudePermissionMode, CustomEndpointView, ModelCatalogItem, PanelState, SubagentTask,
 } from "../types.js";
 
-const app = new App({ name: "Claude Code 子代理面板", version: "1.0.0" }, {});
+const app = new App({ name: "Claude Code 子代理面板", version: "1.1.0" }, {});
 type ToolArgs = Parameters<typeof app.callServerTool>[0]["arguments"];
 type ConfigUpdate = Partial<Pick<PanelState["override"], "model" | "provider" | "effort" | "permissionMode">> & {
   addCustomModel?: string;
@@ -19,7 +19,7 @@ const permissions: Record<ClaudePermissionMode, string> = {
 const sources: Record<ModelCatalogItem["source"], string> = {
   fetched: "远程拉取", settings: "settings 默认", catalog: "本地目录", custom: "自定义",
 };
-const statuses = { running: "运行中", completed: "已完成", failed: "失败" };
+const statuses = { running: "运行中", completed: "已完成", failed: "失败", lost: "已失联" };
 let state: PanelState | undefined;
 let busy = false;
 let polling = false;
@@ -53,6 +53,7 @@ function endpointDraft(endpoint?: CustomEndpointView) {
     name: endpoint?.name ?? "",
     baseUrl: endpoint?.baseUrl ?? "",
     apiKey: "",
+    apiKeyEnv: "",
     authMode: endpoint?.authMode ?? "auth_token",
   };
 }
@@ -95,7 +96,7 @@ function renderEndpoints(current: PanelState): string {
   return `<div id="endpoint-panel" class="endpoint-panel" ${endpointsOpen ? "" : "hidden"}>
     <div>${current.customEndpoints.map((endpoint) => `
       <div class="endpoint-row">
-        <div><strong>${escapeHtml(endpoint.name)}</strong><div class="hint mono">${escapeHtml(endpoint.baseUrl)}</div></div>
+        <div><strong>${escapeHtml(endpoint.name)}</strong>${endpoint.apiKeyEnv ? ` ${badge(`ENV: ${endpoint.apiKeyEnv}`)}` : ""}<div class="hint mono">${escapeHtml(endpoint.baseUrl)}</div></div>
         <div class="row">
           ${action("编辑", "edit", endpoint.id, { selected: draft.id === endpoint.id })}
           ${action(current.effective.provider === endpoint.id ? "已启用" : "启用", "enable", endpoint.id, { disabled: current.effective.provider === endpoint.id })}
@@ -120,8 +121,13 @@ function renderEndpoints(current: PanelState): string {
               aria-describedby="key-hint" placeholder="${escapeHtml(saved?.apiKeyMasked || "输入 API Key")}">
             ${action(showKey ? "隐藏" : "显示", "visibility", "", { selected: showKey })}
           </div>
-          <p id="key-hint" class="hint">${saved ? "留空保留原 Key。修改 URL 后需重新填写 Key。" : "填写此接口使用的 API Key。"}</p>
+          <p id="key-hint" class="hint">${saved ? "URL 不变时，两项留空会保留现有密钥配置。修改 URL 后，两项留空会清除现有密钥配置。" : "选择 API Key 或环境变量名进行鉴权。"}</p>
         </div>
+        <label class="wide">或填写环境变量名（如 MY_ANTHROPIC_KEY）
+          <input id="endpoint-key-env" autocomplete="off" spellcheck="false" pattern="[A-Za-z_][A-Za-z0-9_]*"
+            aria-describedby="key-env-hint" value="${escapeHtml(draft.apiKeyEnv)}" placeholder="${escapeHtml(saved?.apiKeyEnv ?? "MY_ANTHROPIC_KEY")}">
+          <span id="key-env-hint" class="hint">使用此方式时，config.json 只保存环境变量名。执行自定义接口任务时，密钥会通过受限的临时设置文件传给 Claude CLI，并在 CLI 启动读取后或退出时清理。</span>
+        </label>
       </div>
       <div class="row toolbar">
         ${action("拉取模型测试", "fetch-draft")}
@@ -195,7 +201,7 @@ function renderTask(task: SubagentTask, open: boolean): string {
   const duration = Number.isFinite(elapsed) ? `${Math.max(0, elapsed).toFixed(1)} 秒` : "—";
   return `<article class="task">
     <div class="row task-meta">
-      ${badge(statuses[task.status], task.status === "failed" ? "error" : task.status === "running" ? "accent" : "success")}
+      ${badge(statuses[task.status], task.status === "running" ? "accent" : task.status === "completed" ? "success" : "error")}
       <strong>${escapeHtml(task.model)}</strong>${badge(task.effort)}${badge(task.permissionMode)}
       <span>${escapeHtml(duration)}</span>
       ${task.costUsd === undefined ? "" : `<span>$${escapeHtml(task.costUsd.toFixed(4))}</span>`}
@@ -323,15 +329,8 @@ function endpointArgs() {
   if (!document.querySelector<HTMLFormElement>("#endpoint-form")!.reportValidity()) return;
   const baseUrl = draft.baseUrl.trim().replace(/\/+$/, "").replace(/\/v1(?:\/messages)?$/i, "");
   const apiKey = draft.apiKey.trim() || undefined;
-  const saved = state?.customEndpoints.find((endpoint) => endpoint.id === draft.id);
-  if (saved && baseUrl !== saved.baseUrl && !apiKey) {
-    const keyInput = field("endpoint-key");
-    keyInput.setCustomValidity("修改 URL 后需重新填写 Key。");
-    keyInput.reportValidity();
-    keyInput.setCustomValidity("");
-    return;
-  }
-  return { baseUrl, apiKey, authMode: draft.authMode };
+  const apiKeyEnv = draft.apiKeyEnv.trim() || undefined;
+  return { baseUrl, apiKey, apiKeyEnv, authMode: draft.authMode };
 }
 
 function saveEndpoint(): void {
@@ -394,6 +393,7 @@ root.addEventListener("input", (event) => {
     case "endpoint-name": draft.name = target.value; break;
     case "endpoint-url": draft.baseUrl = target.value; break;
     case "endpoint-key": draft.apiKey = target.value; break;
+    case "endpoint-key-env": draft.apiKeyEnv = target.value; break;
     case "custom-model": customModel = target.value; break;
     case "model-filter": filter = target.value; renderModels(); break;
   }

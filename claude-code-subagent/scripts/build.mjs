@@ -9,17 +9,6 @@ const distDir = path.join(rootDir, "dist");
 
 fs.mkdirSync(distDir, { recursive: true });
 
-await esbuild.build({
-  entryPoints: [path.join(rootDir, "src", "server.ts")],
-  outfile: path.join(distDir, "server.mjs"),
-  bundle: true,
-  platform: "node",
-  format: "esm",
-  target: "node20",
-  packages: "external",
-  sourcemap: false,
-});
-
 const uiBundle = await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "ui", "panel.ts")],
   bundle: true,
@@ -48,8 +37,18 @@ const html = `<!DOCTYPE html>
 </html>
 `;
 
-fs.writeFileSync(path.join(distDir, "panel.html"), html, "utf8");
+await esbuild.build({
+  entryPoints: [path.join(rootDir, "src", "server.ts")],
+  outfile: path.join(distDir, "server.mjs"),
+  bundle: true,
+  minify: true,
+  platform: "node",
+  format: "esm",
+  target: "node20",
+  define: { __PANEL_HTML__: JSON.stringify(html) },
+  banner: { js: 'import { createRequire as __bundleCreateRequire } from "node:module"; const require = __bundleCreateRequire(import.meta.url);' },
+  sourcemap: false,
+});
 
-console.log(
-  `Built dist/server.mjs and dist/panel.html (${(Buffer.byteLength(html, "utf8") / 1024).toFixed(1)} KB)`,
-);
+fs.writeFileSync(path.join(distDir, "panel.html"), html, "utf8");
+console.log(`Built dist/server.mjs and dist/panel.html (${(Buffer.byteLength(html, "utf8") / 1024).toFixed(1)} KB)`);

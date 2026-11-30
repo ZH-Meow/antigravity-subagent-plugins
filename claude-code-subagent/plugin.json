@@ -1,7 +1,7 @@
 {
   "name": "claude-code-subagent",
   "displayName": "Claude Code 子代理",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "调用本地 Claude Code CLI 作为编程子代理，在独立侧边栏面板中提供模型、推理强度、权限模式、Anthropic 兼容接口配置与实时任务监控。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

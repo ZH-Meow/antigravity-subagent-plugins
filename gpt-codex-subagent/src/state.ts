@@ -32,7 +32,8 @@ const INSTANCE_ID = `${process.pid}_${crypto.randomUUID()}`;
 const LOCK_MAX_AGE_MS = 30_000;
 const LOCK_WAIT_MS = 750;
 const LOCK_BACKOFF = new Int32Array(new SharedArrayBuffer(4));
-const TASK_STATUSES = new Set(["running", "completed", "failed"]);
+const TASK_STATUSES = new Set(["running", "completed", "failed", "lost"]);
+const OPENAI_BASE_URL = "https://api.openai.com/v1";
 
 export function getCodexHome(): string {
   return process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
@@ -204,10 +205,10 @@ export class StateStore {
       const now = Date.now();
       const secrets = this.knownSecrets();
       for (const task of stale) {
-        task.status = "failed";
+        task.status = "lost";
         task.finishedAt = new Date(now).toISOString();
         task.durationSec = Math.max(0, (now - Date.parse(task.startedAt)) / 1000);
-        task.error = "负责运行任务的 MCP 进程已退出，任务已中断";
+        task.error = "负责运行任务的 MCP 进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
         task.outputFile = this.taskOutputPath(task.taskId);
         fs.mkdirSync(path.dirname(task.outputFile), { recursive: true });
         try {
@@ -231,6 +232,67 @@ export class StateStore {
     return process.env.OPENAI_API_KEY?.trim() || null;
   }
 
+  resolveCustomEndpointKey(endpoint: CustomEndpointStored): string {
+    if (!endpoint.apiKeyEnv) return endpoint.apiKey.trim();
+    const key = process.env[endpoint.apiKeyEnv]?.trim();
+    if (!key) throw new Error(`接口 ${endpoint.name} 缺少凭证：请设置环境变量 ${endpoint.apiKeyEnv}`);
+    return key;
+  }
+
+  resolveCodexProviderAuth(providerId: string): {
+    baseUrl?: string;
+    apiKey?: string;
+    authHint?: string;
+    error?: string;
+    providerFound: boolean;
+  } {
+    const isOpenAI = providerId === "openai";
+    let settings: Record<string, unknown> | undefined;
+    try {
+      const raw = fs.readFileSync(path.join(getCodexHome(), "config.toml"), "utf8");
+      const providers = parseToml(raw).model_providers as Record<string, unknown> | undefined;
+      const config = providers && Object.hasOwn(providers, providerId) ? providers[providerId] : undefined;
+      if (config && typeof config === "object" && !Array.isArray(config)) {
+        settings = config as Record<string, unknown>;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        return {
+          providerFound: isOpenAI,
+          baseUrl: isOpenAI ? OPENAI_BASE_URL : undefined,
+          error: "无法读取 ~/.codex/config.toml 中的提供商配置",
+        };
+      }
+    }
+
+    if (!settings && !isOpenAI) return { providerFound: false };
+    const configuredUrl = typeof settings?.base_url === "string" ? settings.base_url.trim() : "";
+    const baseUrl = configuredUrl || (isOpenAI ? OPENAI_BASE_URL : undefined);
+    const provider = { providerFound: true, baseUrl };
+    for (const field of ["env_key", "bearer_token_env_var"]) {
+      const value = settings?.[field];
+      if (typeof value !== "string" || !value.trim()) continue;
+      const envName = value.trim();
+      const apiKey = process.env[envName]?.trim();
+      return apiKey
+        ? { ...provider, apiKey, authHint: envName }
+        : { ...provider, error: `提供商 ${providerId} 缺少凭证：请设置环境变量 ${envName} 或在面板中配置接口 Key` };
+    }
+    const bearerToken = settings?.experimental_bearer_token;
+    if (typeof bearerToken === "string" && bearerToken.trim()) {
+      return { ...provider, apiKey: bearerToken.trim(), authHint: "experimental_bearer_token" };
+    }
+
+    const normalizedUrl = isOpenAI && baseUrl ? normalizeBaseUrl(baseUrl) : "";
+    if (normalizedUrl && new URL(normalizedUrl).origin === "https://api.openai.com") {
+      const apiKey = this.readCodexAuthKey();
+      return apiKey
+        ? { ...provider, apiKey, authHint: "auth.json / OPENAI_API_KEY" }
+        : { ...provider, error: "提供商 openai 缺少凭证：请设置 OPENAI_API_KEY 或在面板中配置接口 Key" };
+    }
+    return { ...provider, error: `提供商 ${providerId} 缺少凭证：请在提供商配置中设置凭证或在面板中配置接口 Key` };
+  }
+
   knownSecrets(): string[] {
     const secrets = new Set<string>();
     const authKey = this.readCodexAuthKey();
@@ -239,6 +301,8 @@ export class StateStore {
     try {
       for (const endpoint of this.readOverride().customEndpoints) {
         if (endpoint.apiKey.trim()) secrets.add(endpoint.apiKey);
+        const envKey = endpoint.apiKeyEnv && process.env[endpoint.apiKeyEnv]?.trim();
+        if (envKey) secrets.add(envKey);
       }
     } catch {
       // Task storage and error reporting remain available if configuration is unreadable.
@@ -249,8 +313,11 @@ export class StateStore {
       for (const provider of Object.values(config.model_providers ?? {})) {
         if (!provider || typeof provider !== "object") continue;
         const settings = provider as Record<string, unknown>;
-        const envKey = typeof settings.env_key === "string" ? process.env[settings.env_key] : undefined;
-        if (envKey?.trim()) secrets.add(envKey);
+        for (const field of ["env_key", "bearer_token_env_var"]) {
+          const name = settings[field];
+          const envKey = typeof name === "string" ? process.env[name.trim()]?.trim() : undefined;
+          if (envKey) secrets.add(envKey);
+        }
         if (typeof settings.experimental_bearer_token === "string") {
           secrets.add(settings.experimental_bearer_token);
         }
@@ -294,6 +361,7 @@ export class StateStore {
               : ep.id.trim(),
           baseUrl,
           apiKey: typeof ep.apiKey === "string" ? ep.apiKey : "",
+          apiKeyEnv: typeof ep.apiKeyEnv === "string" ? ep.apiKeyEnv.trim() || undefined : undefined,
           wireApi: "responses",
           fetchedModels: Array.isArray(ep.fetchedModels)
             ? ep.fetchedModels.filter(
@@ -337,6 +405,7 @@ export class StateStore {
     name?: string;
     baseUrl: string;
     apiKey?: string;
+    apiKeyEnv?: string;
     fetchedModels?: string[];
     setActive?: boolean;
   }): CustomEndpointStored {
@@ -379,13 +448,17 @@ export class StateStore {
     }
 
     const sameAddress = existing?.baseUrl === normalizedUrl;
-    const nextApiKey = input.apiKey?.trim() || (sameAddress ? existing.apiKey : "");
+    const apiKeyEnv = input.apiKeyEnv === undefined
+      ? (sameAddress ? existing.apiKeyEnv : undefined)
+      : input.apiKeyEnv.trim() || undefined;
+    const nextApiKey = apiKeyEnv ? "" : input.apiKey?.trim() || (sameAddress ? existing.apiKey : "");
 
     const record: CustomEndpointStored = {
       id: finalId,
       name: displayName,
       baseUrl: normalizedUrl,
       apiKey: nextApiKey,
+      apiKeyEnv,
       wireApi: "responses",
       fetchedModels:
         input.fetchedModels !== undefined
@@ -416,7 +489,7 @@ export class StateStore {
     withFileLock(this.configPath, () => {
       const current = this.readOverride();
       const ep = current.customEndpoints.find((item) => item.id === expected.id);
-      if (!ep || ep.baseUrl !== expected.baseUrl || ep.apiKey !== expected.apiKey) return;
+      if (!ep || ep.baseUrl !== expected.baseUrl || ep.apiKey !== expected.apiKey || ep.apiKeyEnv !== expected.apiKeyEnv) return;
       ep.baseUrl = resolvedBaseUrl;
       ep.fetchedModels = models;
       ep.fetchedAt = new Date().toISOString();
@@ -548,8 +621,8 @@ export class StateStore {
               id,
               name: typeof cfg.name === "string" ? cfg.name : id,
               wireApi: "responses",
-              baseUrl:
-                typeof cfg.base_url === "string" ? cfg.base_url : undefined,
+              baseUrl: (typeof cfg.base_url === "string" && cfg.base_url.trim()) ||
+                (id === "openai" ? OPENAI_BASE_URL : undefined),
               isCodexDefault: codexDefault.provider === id,
               source: "codex",
             });
@@ -565,7 +638,7 @@ export class StateStore {
         id: "openai",
         name: "openai (官方默认)",
         wireApi: "responses",
-        baseUrl: "https://api.openai.com/v1",
+        baseUrl: OPENAI_BASE_URL,
         isCodexDefault: !codexDefault.provider || codexDefault.provider === "openai",
         source: "builtin",
       });
@@ -585,7 +658,7 @@ export class StateStore {
       baseUrl: ep.baseUrl,
       isCodexDefault: false,
       source: "panel",
-      hasApiKey: Boolean(ep.apiKey),
+      hasApiKey: Boolean(ep.apiKeyEnv ? process.env[ep.apiKeyEnv]?.trim() : ep.apiKey),
     }));
     return [...panelProviders, ...codexProviders];
   }
@@ -788,8 +861,6 @@ export class StateStore {
   }
 
   findTaskById(taskId: string): SubagentTask | undefined {
-    const task = this.readTasks().find((entry) => entry.taskId === taskId);
-    if (task?.status !== "running" || ownerIsAlive(task.instanceId)) return task;
     this.cleanupStaleRunningTasks();
     return this.readTasks().find((entry) => entry.taskId === taskId);
   }
@@ -831,6 +902,7 @@ export class StateStore {
 
   findTaskByAnyId(id: string): SubagentTask | undefined {
     const trimmed = id.trim();
+    this.cleanupStaleRunningTasks();
     const tasks = this.readTasks();
     return tasks.find(
       (t) => t.taskId === trimmed || t.codexSessionId === trimmed,
@@ -857,6 +929,7 @@ export class StateStore {
       effective.provider,
     );
     const secrets = this.knownSecrets();
+    this.cleanupStaleRunningTasks();
     const tasks = this.readTasks().slice(0, MAX_TASKS).map((task) => {
       const t = this.sanitizeTask(task, secrets);
       if (t.status === "running") {
@@ -874,8 +947,9 @@ export class StateStore {
         id: ep.id,
         name: ep.name,
         baseUrl: ep.baseUrl,
-        hasApiKey: Boolean(ep.apiKey),
-        apiKeyMasked: maskApiKey(ep.apiKey),
+        hasApiKey: Boolean(ep.apiKeyEnv ? process.env[ep.apiKeyEnv]?.trim() : ep.apiKey),
+        apiKeyMasked: ep.apiKeyEnv ? "" : maskApiKey(ep.apiKey),
+        apiKeyEnv: ep.apiKeyEnv,
         wireApi: ep.wireApi,
         fetchedModels: ep.fetchedModels,
         fetchedAt: ep.fetchedAt,

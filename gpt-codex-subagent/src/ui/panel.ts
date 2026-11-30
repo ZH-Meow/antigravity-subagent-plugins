@@ -28,7 +28,7 @@ const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "max", label: "max" },
 ];
 
-const app = new App({ name: "GPT 子代理模型面板", version: "1.2.0" }, {});
+const app = new App({ name: "GPT 子代理模型面板", version: "1.3.0" }, {});
 
 let state: PanelState | null = null;
 let filterText = "";
@@ -48,6 +48,7 @@ let editingEndpointId: string | null = null; // null => creating new endpoint
 let formName = "";
 let formBaseUrl = "";
 let formApiKey = "";
+let formApiKeyEnv = "";
 let showApiKey = false;
 let fetchNotice: { kind: "success" | "error" | "info"; text: string } | null =
   null;
@@ -151,6 +152,7 @@ function loadEndpointIntoForm(ep: CustomEndpointView | null): void {
     formName = "";
     formBaseUrl = "";
     formApiKey = "";
+    formApiKeyEnv = "";
     showApiKey = false;
     return;
   }
@@ -158,6 +160,7 @@ function loadEndpointIntoForm(ep: CustomEndpointView | null): void {
   formName = ep.name;
   formBaseUrl = ep.baseUrl;
   formApiKey = ""; // Never prefill secret; leaving empty preserves saved key
+  formApiKeyEnv = ep.apiKeyEnv ?? "";
   showApiKey = false;
 }
 
@@ -330,6 +333,7 @@ async function saveEndpointAndOptionallyFetch(
         name: formName.trim() || undefined,
         baseUrl: trimmedUrl,
         apiKey: formApiKey.trim() || undefined,
+        apiKeyEnv: formApiKeyEnv.trim(),
         wireApi: "responses",
         setActive: true,
         fetchModels: doFetch,
@@ -475,7 +479,7 @@ function renderTaskCard(task: SubagentTask): string {
       ? "已完成"
       : task.status === "running"
         ? "运行中"
-        : "失败";
+        : task.status === "lost" ? "已失联" : "失败";
   const isExpanded = expandedTaskIds.has(task.taskId);
   const feedback = copyFeedback?.taskId === task.taskId ? copyFeedback : null;
   const isCopied = feedback?.ok === true;
@@ -492,7 +496,7 @@ function renderTaskCard(task: SubagentTask): string {
           aria-expanded="${isExpanded}"
         >
           <span class="task-title-group">
-            <span class="task-badge ${task.status}">
+            <span class="task-badge ${task.status === "lost" ? "failed" : task.status}">
               ${task.status === "running" ? '<span class="pulse-dot"></span>' : ""}
               ${statusLabel}
             </span>
@@ -636,6 +640,7 @@ function renderEndpointSubmenu(): string {
           >
             ${state!.effective.provider === ep.id ? '<span class="dot-live"></span>' : ""}
             ${escapeHtml(ep.name)}
+            ${ep.apiKeyEnv ? `<span class="badge-default">ENV: ${escapeHtml(ep.apiKeyEnv)}</span>` : ""}
           </button>
         `,
           )
@@ -682,7 +687,7 @@ function renderEndpointSubmenu(): string {
             type="${showApiKey ? "text" : "password"}"
             class="text-input"
             value="${escapeHtml(formApiKey)}"
-            placeholder="${editingEp?.hasApiKey ? `已保存: ${escapeHtml(editingEp.apiKeyMasked)}（留空保持不变）` : "sk-..."}"
+            placeholder="${editingEp?.apiKeyMasked ? `已保存: ${escapeHtml(editingEp.apiKeyMasked)}（留空保持不变）` : "sk-..."}"
             autocomplete="off"
             spellcheck="false"
           />
@@ -693,6 +698,12 @@ function renderEndpointSubmenu(): string {
         <span class="submenu-helper">
           密钥仅保存在本机插件数据目录并通过环境变量注入 Codex，不会写入聊天上下文或修改 ~/.codex/config.toml。
         </span>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="ep-key-env-input">或填写环境变量名（如 MY_OPENAI_KEY，不落盘明文）</label>
+        <input id="ep-key-env-input" type="text" class="text-input"
+          value="${escapeHtml(formApiKeyEnv)}" autocomplete="off" spellcheck="false" />
       </div>
 
       <div class="submenu-actions">
@@ -1036,6 +1047,11 @@ function bindEvents(): void {
   ) as HTMLInputElement | null;
   urlInput?.addEventListener("input", () => {
     formBaseUrl = urlInput.value;
+    const saved = state?.customEndpoints.find((endpoint) => endpoint.id === editingEndpointId);
+    if (saved?.apiKeyEnv && formApiKeyEnv === saved.apiKeyEnv && formBaseUrl.trim() !== saved.baseUrl) {
+      formApiKeyEnv = "";
+      if (keyEnvInput) keyEnvInput.value = "";
+    }
   });
 
   const keyInput = document.getElementById(
@@ -1043,6 +1059,11 @@ function bindEvents(): void {
   ) as HTMLInputElement | null;
   keyInput?.addEventListener("input", () => {
     formApiKey = keyInput.value;
+  });
+
+  const keyEnvInput = document.getElementById("ep-key-env-input") as HTMLInputElement | null;
+  keyEnvInput?.addEventListener("input", () => {
+    formApiKeyEnv = keyEnvInput.value;
   });
 
   document.getElementById("btn-toggle-key")?.addEventListener("click", () => {
@@ -1066,6 +1087,11 @@ function bindEvents(): void {
     const apiKey = formApiKey.trim();
     const saved = state?.customEndpoints.find((endpoint) => endpoint.id === editingEndpointId);
     const urlChanged = editingEndpointId !== null && baseUrl !== saved?.baseUrl.trim();
+    if (!apiKey && formApiKeyEnv.trim() !== (saved?.apiKeyEnv ?? "")) {
+      fetchNotice = { kind: "error", text: "请使用「保存并拉取」应用环境变量名的变更" };
+      render();
+      return;
+    }
     if (urlChanged && !apiKey) {
       fetchNotice = { kind: "error", text: "修改 URL 后需重新输入 API Key" };
       render();

@@ -1,6 +1,6 @@
 {
   "name": "claude-code-subagent",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Antigravity MCP plugin wrapping local Claude Code CLI as a coding subagent with an independent model & task control panel.",

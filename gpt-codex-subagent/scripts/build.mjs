@@ -9,7 +9,6 @@ const distDir = path.join(rootDir, "dist");
 
 fs.mkdirSync(distDir, { recursive: true });
 
-// 1. Bundle the MCP server into a standalone ESM entry (keeping node_modules external or bundled cleanly)
 await esbuild.build({
   entryPoints: [path.join(rootDir, "src", "server.ts")],
   outfile: path.join(distDir, "server.mjs"),
@@ -17,7 +16,10 @@ await esbuild.build({
   platform: "node",
   format: "esm",
   target: "node20",
-  packages: "external",
+  minify: true,
+  banner: {
+    js: 'import { createRequire as __bundleCreateRequire } from "node:module"; const require = __bundleCreateRequire(import.meta.url);',
+  },
   sourcemap: false,
 });
 

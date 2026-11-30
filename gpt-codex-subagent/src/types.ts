@@ -14,6 +14,7 @@ export interface CustomEndpointStored {
   name: string;
   baseUrl: string;
   apiKey: string;
+  apiKeyEnv?: string;
   wireApi: WireApiType;
   fetchedModels: string[];
   fetchedAt: string | null;
@@ -25,6 +26,7 @@ export interface CustomEndpointView {
   baseUrl: string;
   hasApiKey: boolean;
   apiKeyMasked: string;
+  apiKeyEnv?: string;
   wireApi: WireApiType;
   fetchedModels: string[];
   fetchedAt: string | null;
@@ -84,7 +86,7 @@ export interface SubagentTask {
   taskId: string;
   instanceId?: string;
   codexSessionId?: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "lost";
   model: string;
   provider: string;
   reasoningEffort: string;

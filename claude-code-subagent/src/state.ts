@@ -11,12 +11,73 @@ import type {
 
 const DEFAULT_PROVIDER = "settings_default";
 const TASK_LIMIT = 50;
+const INSTANCE_ID = `${process.pid}_${randomUUID()}`;
+export const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const lockWait = new Int32Array(new SharedArrayBuffer(4));
 
-function readJson<Value>(file: string): Value | undefined {
+function readJson<Value>(file: string, strict = false): Value | undefined {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8")) as Value;
-  } catch {
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return undefined;
+  }
+}
+
+function pidExited(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 2_147_483_647) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tempPath, filePath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
+}
+
+function staleLock(lockPath: string): boolean {
+  try {
+    return Date.now() - fs.statSync(lockPath).mtimeMs > 30_000
+      && pidExited(Number(fs.readFileSync(lockPath, "utf8")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+function withFileLock<Result>(filePath: string, fn: () => Result, deadline = performance.now() + 1_500): Result {
+  const lockPath = `${filePath}.lock`;
+  let fd: number;
+  for (;;) {
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (performance.now() >= deadline) throw new Error(`等待文件锁超时：${path.basename(filePath)}`);
+      if (staleLock(lockPath)) {
+        withFileLock(lockPath, () => {
+          if (staleLock(lockPath)) fs.unlinkSync(lockPath);
+        }, deadline);
+      }
+      Atomics.wait(lockWait, 0, 0, Math.max(0, Math.min(20, deadline - performance.now())));
+    }
+  }
+  try {
+    fs.writeFileSync(fd, String(process.pid));
+    return fn();
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lockPath);
   }
 }
 
@@ -32,6 +93,13 @@ export function maskApiKey(key: string): string {
   return key.length <= 12 ? "****" : `${key.slice(0, 4)}****${key.slice(-4)}`;
 }
 
+export function resolveEndpointSecret(endpoint: Pick<CustomEndpointStored, "apiKey" | "apiKeyEnv">): string {
+  if (!endpoint.apiKeyEnv) return endpoint.apiKey;
+  const secret = process.env[endpoint.apiKeyEnv];
+  if (!secret?.trim()) throw new Error(`缺少环境变量 ${endpoint.apiKeyEnv}，无法读取自定义接口密钥`);
+  return secret;
+}
+
 type OverrideUpdate = Partial<Pick<SharedConfigOverride, "model" | "provider" | "effort" | "permissionMode">> & {
   addCustomModel?: string;
 };
@@ -39,25 +107,45 @@ type OverrideUpdate = Partial<Pick<SharedConfigOverride, "model" | "provider" | 
 export type TaskRecord = SubagentTask & { cancelled?: boolean };
 
 export class StateStore {
+  readonly instanceId = INSTANCE_ID;
+  readonly tmpDir: string;
   private readonly settingsPath = path.join(os.homedir(), ".claude", "settings.json");
   private readonly outputsDir: string;
   private readonly configFile: string;
   private readonly tasksFile: string;
-  private readonly override: SharedConfigOverride;
-  private tasks: TaskRecord[];
 
   constructor(dataDir: string) {
     this.outputsDir = path.join(path.resolve(dataDir), "outputs");
+    this.tmpDir = path.join(path.resolve(dataDir), "tmp");
     this.configFile = path.join(dataDir, "config.json");
     this.tasksFile = path.join(dataDir, "tasks.json");
     fs.mkdirSync(this.outputsDir, { recursive: true });
-    this.override = {
+    fs.mkdirSync(this.tmpDir, { recursive: true, mode: 0o700 });
+    for (const entry of fs.readdirSync(this.tmpDir, { withFileTypes: true })) {
+      const match = /^settings-(\d+)-.+\.json$/.exec(entry.name);
+      if (entry.isFile() && match && pidExited(Number(match[1]))) {
+        fs.rmSync(path.join(this.tmpDir, entry.name), { force: true });
+      }
+    }
+    this.readTasks();
+  }
+
+  private readConfig(): SharedConfigOverride {
+    return {
       model: null, provider: null, effort: null, permissionMode: null,
       customModels: [], customEndpoints: [], updatedAt: null,
-      ...readJson<Partial<SharedConfigOverride>>(this.configFile),
+      ...readJson<Partial<SharedConfigOverride>>(this.configFile, true),
     };
-    const tasks = readJson<TaskRecord[]>(this.tasksFile);
-    this.tasks = Array.isArray(tasks) ? tasks.slice(0, TASK_LIMIT) : [];
+  }
+
+  private changeConfig<Result>(change: (config: SharedConfigOverride) => Result): Result {
+    return withFileLock(this.configFile, () => {
+      const config = this.readConfig();
+      const result = change(config);
+      config.updatedAt = new Date().toISOString();
+      writeJsonAtomic(this.configFile, config);
+      return result;
+    });
   }
 
   private readSettings() {
@@ -89,21 +177,18 @@ export class StateStore {
   knownSecrets(): string[] {
     const { authToken, apiKey } = this.readSettings();
     return [authToken, apiKey, process.env.ANTHROPIC_AUTH_TOKEN, process.env.ANTHROPIC_API_KEY,
-      ...this.override.customEndpoints.map((endpoint) => endpoint.apiKey)]
+      ...this.readConfig().customEndpoints.flatMap((endpoint) => [
+        endpoint.apiKey, endpoint.apiKeyEnv ? process.env[endpoint.apiKeyEnv] : undefined,
+      ])]
       .filter((value): value is string => Boolean(value));
   }
 
-  private saveConfig(): void {
-    this.override.updatedAt = new Date().toISOString();
-    fs.writeFileSync(this.configFile, JSON.stringify(this.override, null, 2), "utf8");
-  }
-
   findCustomEndpoint(id: string): CustomEndpointStored | undefined {
-    return this.override.customEndpoints.find((endpoint) => endpoint.id === id);
+    return this.readConfig().customEndpoints.find((endpoint) => endpoint.id === id);
   }
 
   saveCustomEndpoint(input: {
-    id?: string; name?: string; baseUrl: string; apiKey?: string; authMode?: AuthMode; setActive?: boolean;
+    id?: string; name?: string; baseUrl: string; apiKey?: string; apiKeyEnv?: string; authMode?: AuthMode; setActive?: boolean;
   }): CustomEndpointStored {
     const baseUrl = normalizeAnthropicBaseUrl(input.baseUrl);
     if (!baseUrl) throw new Error("无效的 Anthropic 接口 URL");
@@ -111,46 +196,57 @@ export class StateStore {
     const slug = (input.id ?? name ?? new URL(baseUrl).host).toLowerCase().replace(/^panel_/, "")
       .replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || generateTaskId();
     const id = `panel_${slug}`;
-    const existing = this.findCustomEndpoint(id);
-    const sameUrl = existing?.baseUrl === baseUrl;
-    const endpoint: CustomEndpointStored = {
-      id, name: name ?? existing?.name ?? new URL(baseUrl).host, baseUrl,
-      apiKey: input.apiKey?.trim() || (sameUrl ? existing?.apiKey ?? "" : ""),
-      authMode: input.authMode ?? existing?.authMode ?? "auth_token",
-      fetchedModels: sameUrl ? existing?.fetchedModels ?? [] : [],
-      fetchedAt: sameUrl ? existing?.fetchedAt ?? null : null,
-    };
-    this.override.customEndpoints = [...this.override.customEndpoints.filter((item) => item.id !== id), endpoint];
-    if (input.setActive) this.override.provider = id;
-    else if (input.setActive === false && this.override.provider === id) this.override.provider = null;
-    this.saveConfig();
-    return endpoint;
+    const apiKey = text(input.apiKey);
+    const apiKeyEnv = text(input.apiKeyEnv);
+    if (apiKeyEnv && !API_KEY_ENV_PATTERN.test(apiKeyEnv)) throw new Error("无效的 API Key 环境变量名");
+    return this.changeConfig((config) => {
+      const existing = config.customEndpoints.find((endpoint) => endpoint.id === id);
+      const sameUrl = existing?.baseUrl === baseUrl;
+      const keepSecret = sameUrl && !apiKey && !apiKeyEnv;
+      const endpoint: CustomEndpointStored = {
+        id, name: name ?? existing?.name ?? new URL(baseUrl).host, baseUrl,
+        apiKey: apiKeyEnv ? "" : apiKey ?? (keepSecret ? existing?.apiKey ?? "" : ""),
+        apiKeyEnv: apiKeyEnv ?? (keepSecret ? existing?.apiKeyEnv : undefined),
+        authMode: input.authMode ?? existing?.authMode ?? "auth_token",
+        fetchedModels: sameUrl ? existing?.fetchedModels ?? [] : [],
+        fetchedAt: sameUrl ? existing?.fetchedAt ?? null : null,
+      };
+      config.customEndpoints = [...config.customEndpoints.filter((item) => item.id !== id), endpoint];
+      if (input.setActive) config.provider = id;
+      else if (input.setActive === false && config.provider === id) config.provider = null;
+      return endpoint;
+    });
   }
 
   deleteCustomEndpoint(id: string): void {
-    this.override.customEndpoints = this.override.customEndpoints.filter((endpoint) => endpoint.id !== id);
-    if (this.override.provider === id) this.override.provider = null;
-    this.saveConfig();
+    this.changeConfig((config) => {
+      config.customEndpoints = config.customEndpoints.filter((endpoint) => endpoint.id !== id);
+      if (config.provider === id) config.provider = null;
+    });
   }
 
   updateEndpointFetchedModels(endpoint: CustomEndpointStored, models: string[]): void {
-    if (this.findCustomEndpoint(endpoint.id) !== endpoint) return;
-    endpoint.fetchedModels = [...new Set(models)];
-    endpoint.fetchedAt = new Date().toISOString();
-    this.saveConfig();
+    this.changeConfig((config) => {
+      const current = config.customEndpoints.find((item) => item.id === endpoint.id);
+      if (!current || current.baseUrl !== endpoint.baseUrl || current.authMode !== endpoint.authMode
+        || current.apiKey !== endpoint.apiKey || current.apiKeyEnv !== endpoint.apiKeyEnv) return;
+      current.fetchedModels = [...new Set(models)];
+      current.fetchedAt = new Date().toISOString();
+    });
   }
 
   updateOverride(input: OverrideUpdate): void {
-    if (input.provider && input.provider !== DEFAULT_PROVIDER && !this.findCustomEndpoint(input.provider)) {
-      throw new Error("找不到指定的接口");
-    }
-    if (input.model !== undefined) this.override.model = text(input.model);
-    if (input.provider !== undefined) this.override.provider = text(input.provider);
-    if (input.effort !== undefined) this.override.effort = input.effort;
-    if (input.permissionMode !== undefined) this.override.permissionMode = input.permissionMode;
-    const customModel = text(input.addCustomModel);
-    if (customModel && !this.override.customModels.includes(customModel)) this.override.customModels.push(customModel);
-    this.saveConfig();
+    this.changeConfig((config) => {
+      if (input.provider && input.provider !== DEFAULT_PROVIDER && !config.customEndpoints.some((endpoint) => endpoint.id === input.provider)) {
+        throw new Error("找不到指定的接口");
+      }
+      if (input.model !== undefined) config.model = text(input.model);
+      if (input.provider !== undefined) config.provider = text(input.provider);
+      if (input.effort !== undefined) config.effort = input.effort;
+      if (input.permissionMode !== undefined) config.permissionMode = input.permissionMode;
+      const customModel = text(input.addCustomModel);
+      if (customModel && !config.customModels.includes(customModel)) config.customModels.push(customModel);
+    });
   }
 
   resetOverride(): void {
@@ -175,12 +271,48 @@ export class StateStore {
     return /^[a-z\d_-]+$/i.test(taskId) ? path.join(this.outputsDir, `${taskId}.txt`) : undefined;
   }
 
-  private saveTask(task: TaskRecord): void {
-    const index = this.tasks.findIndex((item) => item.taskId === task.taskId);
-    if (index >= 0) this.tasks[index] = task;
-    else this.tasks.unshift(task);
-    this.removeOutputs(this.tasks.splice(TASK_LIMIT));
-    fs.writeFileSync(this.tasksFile, JSON.stringify(this.tasks, null, 2), "utf8");
+  private mutateTask(task: TaskRecord, output?: string): void {
+    withFileLock(this.tasksFile, () => {
+      const tasks = this.loadTasks();
+      const index = tasks.findIndex((item) => item.taskId === task.taskId);
+      if (index >= 0) tasks[index] = { ...tasks[index], ...task };
+      else tasks.unshift(task);
+      if (task.outputFile && output !== undefined) fs.writeFileSync(task.outputFile, output, { mode: 0o600 });
+      let finishedCount = 0;
+      const removed: TaskRecord[] = [];
+      const retained = tasks.filter((item) => {
+        if (item.status === "running" || ++finishedCount <= TASK_LIMIT) return true;
+        removed.push(item);
+        return false;
+      });
+      writeJsonAtomic(this.tasksFile, retained);
+      this.removeOutputs(removed);
+    });
+  }
+
+  private loadTasks(): TaskRecord[] {
+    return readJson<TaskRecord[]>(this.tasksFile, true) ?? [];
+  }
+
+  private readTasks(): TaskRecord[] {
+    const tasks = this.loadTasks();
+    const isOrphan = (task: TaskRecord) => task.status === "running" && task.instanceId
+      && pidExited(Number(task.instanceId.split("_", 1)[0]));
+    if (!tasks.some(isOrphan)) return tasks;
+    return withFileLock(this.tasksFile, () => {
+      const current = this.loadTasks();
+      const finishedAt = new Date().toISOString();
+      let changed = false;
+      for (const task of current) {
+        if (!isOrphan(task)) continue;
+        task.status = "lost";
+        task.finishedAt = finishedAt;
+        task.error = "负责运行任务的 MCP 服务进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
+        changed = true;
+      }
+      if (changed) writeJsonAtomic(this.tasksFile, current);
+      return current;
+    });
   }
 
   private removeOutputs(tasks: TaskRecord[]): void {
@@ -191,23 +323,21 @@ export class StateStore {
   }
 
   recordTaskStart(task: TaskRecord): void {
-    this.saveTask(task);
+    this.mutateTask(task);
   }
 
   recordTaskFinish(task: TaskRecord, output: string, secrets: Iterable<string> = this.knownSecrets()): TaskRecord {
-    const file = this.outputPath(task.taskId);
-    if (file) fs.writeFileSync(file, scrubSecrets(output, secrets), "utf8");
-    const finished = { ...task, outputFile: file };
-    this.saveTask(finished);
+    const finished = { ...task, outputFile: this.outputPath(task.taskId) };
+    this.mutateTask(finished, scrubSecrets(output, secrets));
     return finished;
   }
 
   findTaskById(taskId: string): TaskRecord | undefined {
-    return this.tasks.find((task) => task.taskId === taskId);
+    return this.readTasks().find((task) => task.taskId === taskId);
   }
 
   findTaskBySessionId(sessionId: string): TaskRecord | undefined {
-    return this.tasks.find((task) => task.claudeSessionId === sessionId);
+    return this.readTasks().find((task) => task.claudeSessionId === sessionId);
   }
 
   readTaskOutput(taskId: string): string | undefined {
@@ -216,21 +346,24 @@ export class StateStore {
   }
 
   clearFinishedTasks(): void {
-    this.removeOutputs(this.tasks.filter((task) => task.status !== "running"));
-    this.tasks = this.tasks.filter((task) => task.status === "running");
-    fs.writeFileSync(this.tasksFile, JSON.stringify(this.tasks, null, 2), "utf8");
+    this.readTasks();
+    withFileLock(this.tasksFile, () => {
+      const tasks = this.loadTasks();
+      writeJsonAtomic(this.tasksFile, tasks.filter((task) => task.status === "running"));
+      this.removeOutputs(tasks.filter((task) => task.status !== "running"));
+    });
   }
 
   buildPanelState(claudeAvailable: boolean, claudeBinaryHint: string): PanelState {
     const { settings } = this.readSettings();
-    const { customEndpoints, ...override } = this.override;
+    const { customEndpoints, ...override } = this.readConfig();
     const providers: ProviderInfo[] = [{
       id: DEFAULT_PROVIDER, name: "Claude 默认配置 (~/.claude/settings.json)", baseUrl: settings.baseUrl ?? undefined,
       authMode: settings.hasAuthToken ? "auth_token" : "api_key", isSettingsDefault: true,
       source: "settings", hasApiKey: settings.hasAuthToken || settings.hasApiKey,
     }, ...customEndpoints.map((endpoint): ProviderInfo => ({
       id: endpoint.id, name: endpoint.name, baseUrl: endpoint.baseUrl, authMode: endpoint.authMode,
-      isSettingsDefault: false, source: "panel", hasApiKey: Boolean(endpoint.apiKey),
+      isSettingsDefault: false, source: "panel", hasApiKey: Boolean(endpoint.apiKeyEnv || endpoint.apiKey),
     }))];
     const provider = providers.find((item) => item.id === override.provider) ?? providers[0];
     const models = new Map<string, ModelCatalogItem>();
@@ -274,9 +407,9 @@ export class StateStore {
       providers,
       models: [...models.values()],
       customEndpoints: customEndpoints.map(({ apiKey, ...endpoint }) => ({
-        ...endpoint, hasApiKey: Boolean(apiKey), apiKeyMasked: maskApiKey(apiKey),
+        ...endpoint, hasApiKey: Boolean(endpoint.apiKeyEnv || apiKey), apiKeyMasked: apiKey ? maskApiKey(apiKey) : "",
       })),
-      tasks: this.tasks.map((task) => this.sanitizeTask(task, secrets)),
+      tasks: this.readTasks().map((task) => this.sanitizeTask(task, secrets)),
       claudeAvailable, claudeBinaryHint: scrubSecrets(claudeBinaryHint, secrets), serverTime: new Date().toISOString(),
     };
   }

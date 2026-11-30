@@ -19,8 +19,8 @@ import type { CustomEndpointStored, SubagentTask } from "./types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://gpt-codex/panel.html";
-const waitSecSchema = z.number().int().min(5).max(150).optional().default(120)
-  .describe("单次等待秒数，范围 5–150，默认 120。超过后可用 codex_wait 续等。");
+const waitSecSchema = z.number().int().min(0).max(150).optional().default(120)
+  .describe("单次等待秒数，范围 0–150，默认 120。填 0 立即返回任务状态，可用 codex_wait 续等。");
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -109,8 +109,10 @@ function finishedResult(task: SubagentTask): CallToolResult {
   const output = scrubSecrets(store.readTaskOutput(task.taskId) ?? task.summary ?? "", secrets);
   const error = task.error ? scrubSecrets(task.error, secrets) : null;
   const ok = task.status === "completed";
+  const trackingLost = task.status === "lost";
   const header = [
-    `[GPT 子代理${task.isResume ? "续接" : ""}任务 ${ok ? "已完成" : "失败"}]`,
+    trackingLost ? "[GPT 子代理任务 已失去跟踪（后台是否停止仍未知）]"
+      : `[GPT 子代理${task.isResume ? "续接" : ""}任务 ${ok ? "已完成" : "失败"}]`,
     `任务ID: ${task.taskId}`,
     `Codex会话ID: ${task.codexSessionId || "(未返回)"}`,
     `模型: ${task.model} | 提供商: ${task.provider} | 推理强度: ${task.reasoningEffort} | 耗时: ${task.durationSec ?? 0}s`,
@@ -121,14 +123,14 @@ function finishedResult(task: SubagentTask): CallToolResult {
   return {
     isError: !ok,
     content: [{ type: "text", text: `${header}\n\n${body}` }],
-    structuredContent: { ...task, ok, codexSessionId: task.codexSessionId ?? null, output, error },
+    structuredContent: { ...task, ok, ...(trackingLost ? { trackingLost } : {}), codexSessionId: task.codexSessionId ?? null, output, error },
   };
 }
 
 async function waitForTask(taskId: string, waitSec: number): Promise<CallToolResult> {
   const deadline = performance.now() + waitSec * 1000;
   const entry = runningTasks.get(taskId);
-  if (entry) {
+  if (entry && waitSec > 0) {
     const timer = new AbortController();
     try {
       const finished = await Promise.race([
@@ -144,7 +146,7 @@ async function waitForTask(taskId: string, waitSec: number): Promise<CallToolRes
     if (!task) throw new Error(`找不到任务：${taskId}`);
     if (task.status !== "running") return finishedResult(task);
     const timeLeft = deadline - performance.now();
-    if (timeLeft <= 0) return runningResult(task);
+    if (waitSec === 0 || timeLeft <= 0) return runningResult(task);
     await delay(Math.min(timeLeft, 500));
   }
 }
@@ -169,7 +171,7 @@ function startTask(options: RunCodexOptions, waitSec: number): Promise<CallToolR
 
 const server = new McpServer({
   name: "gpt-codex-subagent",
-  version: "1.2.0",
+  version: "1.3.0",
 });
 
 // 1. Register MCP App UI HTML resource
@@ -388,16 +390,28 @@ server.registerTool(
   },
   guardTool(async (args) => {
     const entry = runningTasks.get(args.task_id);
-    if (!entry?.control) {
-      const existing = store.findTaskById(args.task_id);
-      if (!existing) throw new Error(`找不到任务：${args.task_id}`);
+    const existing = store.findTaskById(args.task_id);
+    if (!existing) throw new Error(`找不到任务：${args.task_id}`);
+    const lost = existing.status === "lost" || (existing.status === "running" && !entry?.control);
+    if (lost || existing.status !== "running") {
       return {
-        isError: false,
-        content: [{ type: "text", text: `任务 ${args.task_id} 当前状态为 ${existing.status}，无需叫停。` }],
-        structuredContent: { ok: true, cancelled: false, status: existing.status, taskId: existing.taskId, codexSessionId: existing.codexSessionId ?? null },
+        isError: lost,
+        content: [{ type: "text", text: lost
+          ? "已失去该任务的进程控制权，后台子进程是否已停止仍未知"
+          : `任务 ${args.task_id} 已结束，无需叫停。` }],
+        structuredContent: {
+          ok: !lost,
+          cancelled: false,
+          cancelState: lost ? "lost" : "already_finished",
+          status: existing.status,
+          taskId: existing.taskId,
+          codexSessionId: existing.codexSessionId ?? null,
+        },
       };
     }
-    entry.control.cancel(args.reason);
+    if (!entry?.control?.cancel(args.reason)) {
+      throw new Error(`无法发出任务 ${args.task_id} 的叫停信号，请用 codex_wait 查询结果。`);
+    }
     const timer = new AbortController();
     let settledTask: SubagentTask | undefined;
     try {
@@ -408,20 +422,20 @@ server.registerTool(
     } finally {
       timer.abort();
     }
-    const latest = settledTask ?? store.findTaskById(args.task_id);
-    const sid = latest?.codexSessionId ?? null;
-    const msg = sid
-      ? `已叫停任务 ${args.task_id}（Codex 会话 ID: ${sid}），现在可直接调用 codex_resume 传入纠偏指令将其拉回正轨。`
-      : `已叫停任务 ${args.task_id}（尚未生成 Codex 会话 ID，可直接重新调用 codex_run）。`;
+    const latest = settledTask ?? store.findTaskById(args.task_id) ?? existing;
+    const msg = settledTask
+      ? `已确认终止任务 ${args.task_id}`
+      : "已发送终止信号，进程仍在退出中，请稍后检查状态";
     return {
       isError: false,
       content: [{ type: "text", text: msg }],
       structuredContent: {
         ok: true,
-        cancelled: true,
+        cancelled: Boolean(settledTask),
+        cancelState: settledTask ? "cancelled" : "cancelling",
         taskId: args.task_id,
-        codexSessionId: sid,
-        status: latest?.status ?? "failed",
+        codexSessionId: latest.codexSessionId ?? null,
+        status: latest.status,
       },
     };
   }),
@@ -459,7 +473,7 @@ server.registerTool(
       `最近任务 (${recent.length}/${state.tasks.length}):`,
       ...recent.map(
         (t) =>
-          `- [${t.status}] ${t.model}${t.isResume ? " (resume)" : ""} | ${t.taskId} | ${t.durationSec ?? 0}s`,
+          `- [${t.status}]${t.status === "lost" ? "（失去跟踪，后台是否停止未知）" : ""} ${t.model}${t.isResume ? " (resume)" : ""} | ${t.taskId} | ${t.durationSec ?? 0}s`,
       ),
     ];
     return {
@@ -574,6 +588,7 @@ registerAppTool(
       name: z.string().optional(),
       baseUrl: z.string().min(1),
       apiKey: z.string().optional(),
+      apiKeyEnv: z.string().optional(),
       wireApi: z.literal("responses").optional(),
       setActive: z.boolean().optional().default(true),
       fetchModels: z.boolean().optional().default(true),
@@ -590,13 +605,19 @@ registerAppTool(
       name: args.name,
       baseUrl: args.baseUrl,
       apiKey: args.apiKey,
+      apiKeyEnv: args.apiKeyEnv,
       setActive: args.setActive,
     });
 
     let fetchResult: Awaited<ReturnType<typeof fetchModelsFromEndpoint>> | null = null;
 
     if (args.fetchModels) {
-      fetchResult = await fetchModelsFromEndpoint(saved.baseUrl, saved.apiKey);
+      try {
+        fetchResult = await fetchModelsFromEndpoint(saved.baseUrl, store.resolveCustomEndpointKey(saved));
+      } catch (error) {
+        const message = scrubSecrets(error instanceof Error ? error.message : String(error), store.knownSecrets());
+        fetchResult = { ok: false, models: [], endpointTried: "", error: message };
+      }
       if (fetchResult.ok && fetchResult.resolvedBaseUrl) {
         store.updateEndpointFetchedModels(saved, fetchResult.models, fetchResult.resolvedBaseUrl);
       }
@@ -637,24 +658,35 @@ registerAppTool(
     },
   },
   guardTool(async (args) => {
-    let targetUrl = args.baseUrl?.trim() ? normalizeBaseUrl(args.baseUrl) : "";
+    const inputUrl = args.baseUrl?.trim();
+    let targetUrl = inputUrl ? normalizeBaseUrl(inputUrl) : "";
+    if (inputUrl && !targetUrl) throw new Error("请输入有效的 Base URL");
     let targetKey = args.apiKey?.trim() || "";
     let savedEndpoint: CustomEndpointStored | undefined;
     const endpointId = args.endpointId?.trim();
 
     if (endpointId) {
       const custom = store.findCustomEndpoint(endpointId);
-      const codex = custom ? undefined : store.readCodexToml().providers.find(
-        (provider) => provider.source === "codex" && provider.id === endpointId,
-      );
-      if (!custom && !codex) throw new Error(`未知接口 ID：${endpointId}`);
+      const provider = custom ? undefined : store.resolveCodexProviderAuth(endpointId);
+      if (!custom && !provider?.providerFound) {
+        throw new Error(provider?.error ?? `未知接口 ID：${endpointId}`);
+      }
 
-      const configuredUrl = custom?.baseUrl || codex?.baseUrl;
+      const configuredUrl = custom?.baseUrl || provider?.baseUrl;
       const normalizedUrl = configuredUrl ? normalizeBaseUrl(configuredUrl) : "";
       if (!targetUrl) targetUrl = normalizedUrl;
       if (targetUrl && targetUrl === normalizedUrl) {
-        if (!targetKey) targetKey = custom?.apiKey ?? store.readCodexAuthKey() ?? "";
-        if (custom && targetKey === custom.apiKey) savedEndpoint = custom;
+        if (!targetKey) {
+          if (custom) {
+            targetKey = store.resolveCustomEndpointKey(custom);
+            savedEndpoint = custom;
+          } else {
+            if (provider?.error) throw new Error(provider.error);
+            targetKey = provider?.apiKey ?? "";
+          }
+        } else if (custom && !custom.apiKeyEnv && targetKey === custom.apiKey.trim()) {
+          savedEndpoint = custom;
+        }
       }
     }
 

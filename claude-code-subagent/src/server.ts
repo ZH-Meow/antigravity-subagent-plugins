@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -10,16 +9,19 @@ import { z } from "zod";
 import { detectClaudeBinary, executeClaudeTask, type RunClaudeOptions, type RunningTaskControl } from "./claudeRunner.js";
 import { fetchModelsFromAnthropicEndpoint, normalizeAnthropicBaseUrl } from "./modelFetcher.js";
 import { scrubSecrets } from "./secrets.js";
-import { StateStore, type TaskRecord } from "./state.js";
+import { API_KEY_ENV_PATTERN, resolveEndpointSecret, StateStore, type TaskRecord } from "./state.js";
+
+declare const __PANEL_HTML__: string;
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const APP_URI = "ui://claude-code/panel.html";
 const PANEL_TITLE = "Claude Code 子代理";
 const appMeta = { ui: { visibility: ["app" as const] } };
-const waitSchema = z.number().int().min(5).max(150).default(120);
+const waitSchema = z.number().int().min(0).max(150).default(120);
 const effortSchema = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const permissionSchema = z.enum(["plan", "acceptEdits", "auto", "dontAsk"]);
 const authSchema = z.enum(["auth_token", "api_key"]);
+const apiKeyEnvSchema = z.string().trim().regex(API_KEY_ENV_PATTERN, "无效的 API Key 环境变量名").optional();
 const nonempty = z.string().trim().min(1);
 const launchSchema = {
   prompt: z.string().min(1), model: nonempty.optional(), provider: nonempty.optional(),
@@ -38,7 +40,7 @@ function dataDir(): string {
 
 const store = new StateStore(path.resolve(dataDir()));
 const launchSpec = detectClaudeBinary();
-const server = new McpServer({ name: "claude-code-subagent", version: "1.0.0" });
+const server = new McpServer({ name: "claude-code-subagent", version: "1.1.0" });
 const runningTasks = new Map<string, { pending: Promise<TaskRecord>; control: RunningTaskControl }>();
 
 function panelState() {
@@ -51,9 +53,11 @@ function reply(text: string, structuredContent: Record<string, unknown>, isError
 
 function guardTool<Args>(handler: (args: Args) => CallToolResult | Promise<CallToolResult>) {
   return async (args: Args): Promise<CallToolResult> => {
-    const apiKey = (args as { apiKey?: string } | undefined)?.apiKey;
-    const secrets = [...store.knownSecrets(), ...(apiKey ? [apiKey, apiKey.trim()] : [])];
+    const { apiKey, apiKeyEnv } = (args as { apiKey?: string; apiKeyEnv?: string } | undefined) ?? {};
+    const envKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+    const secrets = [apiKey, apiKey?.trim(), envKey].filter((value): value is string => Boolean(value));
     try {
+      secrets.push(...store.knownSecrets());
       return await handler(args);
     } catch (error) {
       const message = scrubSecrets(error instanceof Error ? error.message : String(error), secrets);
@@ -75,6 +79,11 @@ function taskResult(task: TaskRecord, recentActivity: string[] = []): CallToolRe
     return reply([nextStep, ...recentActivity].join("\n"), { ...safe, ok: true, recentActivity, nextStep });
   }
   const output = scrubSecrets(store.readTaskOutput(safe.taskId) ?? safe.summary ?? "", store.knownSecrets());
+  if (safe.status === "lost") {
+    return reply(["任务已失去跟踪（后台子进程是否停止仍未知）", output].filter(Boolean).join("\n"), {
+      ...safe, ok: false, trackingLost: true, output,
+    }, true);
+  }
   const ok = safe.status === "completed";
   const nextStep = safe.cancelled && safe.claudeSessionId
     ? `可用 claude_resume 续接会话 ${safe.claudeSessionId} 并提供纠偏指令。` : undefined;
@@ -84,20 +93,23 @@ function taskResult(task: TaskRecord, recentActivity: string[] = []): CallToolRe
 }
 
 async function waitForTask(taskId: string, seconds: number): Promise<CallToolResult> {
+  const deadline = performance.now() + seconds * 1_000;
   const running = runningTasks.get(taskId);
-  if (running) {
+  if (running && seconds > 0) {
     const timer = new AbortController();
     try {
-      const finished = await Promise.race([running.pending, delay(seconds * 1_000, undefined, { signal: timer.signal })]);
-      if (finished) return taskResult(finished);
+      await Promise.race([running.pending, delay(deadline - performance.now(), undefined, { signal: timer.signal })]);
     } finally {
       timer.abort();
     }
-    return taskResult(taskById(taskId), running.control.getRecentActivity());
   }
-  const task = taskById(taskId);
-  if (task.status === "running") return reply("任务记录仍显示运行中，当前服务没有对应的执行进程。", { ...store.sanitizeTask(task), ok: false }, true);
-  return taskResult(task);
+  for (;;) {
+    const task = taskById(taskId);
+    if (task.status !== "running") return taskResult(task);
+    const timeLeft = deadline - performance.now();
+    if (seconds === 0 || timeLeft <= 0) return taskResult(task, running?.control.getRecentActivity());
+    await delay(Math.min(timeLeft, 500));
+  }
 }
 
 function startTask(options: RunClaudeOptions, waitSec: number): Promise<CallToolResult> {
@@ -115,7 +127,7 @@ function startTask(options: RunClaudeOptions, waitSec: number): Promise<CallTool
 }
 
 registerAppResource(server, "Claude Code 子代理面板", APP_URI, { mimeType: RESOURCE_MIME_TYPE }, async () => ({
-  contents: [{ uri: APP_URI, mimeType: RESOURCE_MIME_TYPE, text: fs.readFileSync(path.join(rootDir, "dist", "panel.html"), "utf8") }],
+  contents: [{ uri: APP_URI, mimeType: RESOURCE_MIME_TYPE, text: __PANEL_HTML__ }],
 }));
 
 registerAppTool(server, "open_claude_panel", {
@@ -141,7 +153,7 @@ server.registerTool("claude_resume", {
   startTask({ ...args, resumeSessionId: session_id, permissionMode: permission_mode, timeoutSec: timeout_sec }, wait_sec)));
 
 server.registerTool("claude_wait", {
-  description: "等待任务完成，单次 5 至 150 秒，默认 120 秒。",
+  description: "等待任务完成，单次 0 至 150 秒，默认 120 秒。",
   inputSchema: { task_id: nonempty, wait_sec: waitSchema },
 }, guardTool(({ task_id, wait_sec }) => waitForTask(task_id, wait_sec)));
 
@@ -151,21 +163,32 @@ server.registerTool("claude_cancel", {
 }, guardTool(async ({ task_id, reason }) => {
   const task = taskById(task_id);
   const running = runningTasks.get(task_id);
-  if (!running) {
-    const message = task.status === "running" ? "当前服务没有对应的执行进程" : "任务已结束";
-    return reply(message, { ...store.sanitizeTask(task), ok: task.status !== "running", cancelled: Boolean(task.cancelled) }, task.status === "running");
+  const safe = store.sanitizeTask(task);
+  if (task.status === "completed" || task.status === "failed") {
+    return reply("任务已结束。", { ...safe, ok: true, cancelState: "already_finished" });
   }
-  running.control.cancel(reason);
+  if (task.status === "lost" || !running || !running.control.cancel(reason)) {
+    return reply("已失去该任务的进程控制权，后台子进程是否已停止仍未知。", {
+      ...safe, ok: false, cancelState: "lost",
+    }, true);
+  }
   const timer = new AbortController();
+  let finished: TaskRecord | undefined;
   try {
-    await Promise.race([running.pending, delay(3_000, undefined, { signal: timer.signal })]);
+    finished = await Promise.race([running.pending, delay(3_000, undefined, { signal: timer.signal })]);
   } finally {
     timer.abort();
   }
-  const current = store.sanitizeTask(taskById(task_id));
+  const recentActivity = running.control.getRecentActivity();
+  if (!finished) {
+    return reply("已发送终止信号，进程仍在退出中，请稍后检查。", {
+      ...store.sanitizeTask(taskById(task_id)), ok: true, cancelState: "cancelling", recentActivity,
+    });
+  }
+  const current = store.sanitizeTask(finished);
   const nextStep = current.claudeSessionId ? `可用 claude_resume 续接 ${current.claudeSessionId} 并纠偏。` : undefined;
-  return reply([current.cancelled ? "已叫停任务。" : "任务进程已退出。", nextStep].filter(Boolean).join(" "), {
-    ...current, ok: true, recentActivity: running.control.getRecentActivity(), nextStep,
+  return reply(["已确认终止任务。", nextStep].filter(Boolean).join(" "), {
+    ...current, ok: true, cancelState: "cancelled", recentActivity, nextStep,
   });
 }));
 
@@ -177,7 +200,9 @@ server.registerTool("claude_status", {
   const recent = tasks.slice(0, limit).map((task) => ({
     ...task, recentActivity: runningTasks.get(task.taskId)?.control.getRecentActivity() ?? [],
   }));
-  return reply(`Claude Code ${claudeAvailable ? "可用" : "不可用"}，显示 ${recent.length} 条任务。`, {
+  const lostCount = tasks.filter((task) => task.status === "lost").length;
+  const lostSummary = lostCount ? `已记录 ${lostCount} 条失去跟踪的任务。` : "";
+  return reply(`Claude Code ${claudeAvailable ? "可用" : "不可用"}，显示 ${recent.length} 条任务。${lostSummary}`, {
     ok: true, tasks: recent, effective, claudeAvailable, claudeBinaryHint,
   });
 }));
@@ -209,12 +234,19 @@ registerAppTool(server, "claude_panel_save_endpoint", {
   description: "保存自定义 Anthropic 接口，可同时拉取模型。",
   inputSchema: {
     id: nonempty.optional(), name: z.string().optional(), baseUrl: nonempty, apiKey: z.string().optional(),
+    apiKeyEnv: apiKeyEnvSchema,
     authMode: authSchema.optional(), setActive: z.boolean().optional(), fetchModels: z.boolean().optional().default(true),
   }, _meta: appMeta,
 }, guardTool(async ({ fetchModels, ...args }) => {
   const endpoint = store.saveCustomEndpoint(args);
-  const fetchResult = fetchModels
-    ? await fetchModelsFromAnthropicEndpoint(endpoint.baseUrl, endpoint.apiKey, endpoint.authMode) : undefined;
+  let fetchResult: Awaited<ReturnType<typeof fetchModelsFromAnthropicEndpoint>> | undefined;
+  if (fetchModels) {
+    try {
+      fetchResult = await fetchModelsFromAnthropicEndpoint(endpoint.baseUrl, resolveEndpointSecret(endpoint), endpoint.authMode);
+    } catch (error) {
+      fetchResult = { ok: false, models: [], endpointTried: "", error: scrubSecrets(String(error), store.knownSecrets()) };
+    }
+  }
   if (fetchResult?.ok) store.updateEndpointFetchedModels(endpoint, fetchResult.models);
   return reply(fetchResult?.error ? `已保存接口。${fetchResult.error}` : "已保存接口", {
     ...panelState(), savedEndpointId: endpoint.id, fetchResult,
@@ -223,15 +255,20 @@ registerAppTool(server, "claude_panel_save_endpoint", {
 
 registerAppTool(server, "claude_panel_fetch_models", {
   description: "从自定义或临时 Anthropic 接口拉取模型。",
-  inputSchema: { endpointId: nonempty.optional(), baseUrl: nonempty.optional(), apiKey: z.string().optional(), authMode: authSchema.optional() },
+  inputSchema: {
+    endpointId: nonempty.optional(), baseUrl: nonempty.optional(), apiKey: z.string().optional(),
+    apiKeyEnv: apiKeyEnvSchema, authMode: authSchema.optional(),
+  },
   _meta: appMeta,
-}, guardTool(async ({ endpointId, baseUrl, apiKey, authMode }) => {
+}, guardTool(async ({ endpointId, baseUrl, apiKey, apiKeyEnv, authMode }) => {
   const endpoint = endpointId ? store.findCustomEndpoint(endpointId) : undefined;
   if (endpointId && !endpoint) throw new Error("找不到指定的接口");
   const targetUrl = normalizeAnthropicBaseUrl(baseUrl ?? endpoint?.baseUrl ?? "");
   if (!targetUrl) throw new Error("无效的 Anthropic 接口 URL");
   const matchingEndpoint = endpoint?.baseUrl === targetUrl ? endpoint : undefined;
-  const effectiveKey = apiKey?.trim() || matchingEndpoint?.apiKey;
+  const effectiveKey = apiKeyEnv
+    ? resolveEndpointSecret({ apiKey: "", apiKeyEnv })
+    : apiKey?.trim() || (matchingEndpoint ? resolveEndpointSecret(matchingEndpoint) : undefined);
   const fetchResult = await fetchModelsFromAnthropicEndpoint(targetUrl, effectiveKey, authMode ?? endpoint?.authMode);
   if (fetchResult.ok && matchingEndpoint) store.updateEndpointFetchedModels(matchingEndpoint, fetchResult.models);
   return reply(fetchResult.error ?? "已拉取模型", { ...panelState(), fetchResult }, !fetchResult.ok);

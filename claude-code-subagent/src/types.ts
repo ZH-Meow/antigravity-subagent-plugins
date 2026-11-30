@@ -10,6 +10,7 @@ export interface CustomEndpointStored {
   /** Anthropic base URL without trailing /v1 or /v1/messages (e.g. http://localhost:18088 or https://api.anthropic.com) */
   baseUrl: string;
   apiKey: string;
+  apiKeyEnv?: string;
   authMode: AuthMode;
   fetchedModels: string[];
   fetchedAt: string | null;
@@ -22,6 +23,7 @@ export interface CustomEndpointView {
   authMode: AuthMode;
   hasApiKey: boolean;
   apiKeyMasked: string;
+  apiKeyEnv?: string;
   fetchedModels: string[];
   fetchedAt: string | null;
 }
@@ -85,8 +87,9 @@ export interface EffectiveConfig {
 
 export interface SubagentTask {
   taskId: string;
+  instanceId?: string;
   claudeSessionId?: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "lost";
   model: string;
   provider: string;
   effort: string;

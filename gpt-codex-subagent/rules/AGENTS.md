@@ -16,8 +16,8 @@
 3. **派发、监控与紧急纠偏规范**
    - 新编码任务调用 `codex_run`，务必传入准确的 `workdir`（项目根目录绝对路径）与清晰、可执行的 `prompt`（明确涉及的文件、接口约束与不要改动的部分）。
    - **反过度防御约束（重要）**：向 Codex 派发任务时，明确要求其**保持代码简洁直接（KISS）**——只做必要的边界处理，**禁止堆砌多余的哈希校验、门禁校验、重复多层校验、过度抽象或自行反复跑多轮验证**；改完代码尽快交卷，把构建、测试和最终验收留给 Gemini 负责，避免 Codex 陷入十几分钟的防御性磨洋工。
-   - **途中监控与紧急叫停纠偏（重要）**：派发任务时优先用较短的 `wait_sec`（如 60–90 秒）定期观察；每次收到 `status: "running"` 时，立即检查返回的 `recentActivity` 动态与耗时。一旦发现某一路 Codex 出现钻牛角尖苗头（例如反复跑多轮自检命令、大面积重构非目标文件、堆砌冗余门禁/哈希校验或偏离核心需求），**立刻调用 `codex_cancel({ task_id })` 单独叫停该路**，随后紧接用 `codex_resume`（传入保留下来的 `codexSessionId`）下达简明纠偏指令，把它直接拉回正轨，不牵连其他并行任务！
-   - `codex_run`、`codex_resume` 和 `codex_wait` 默认单次等待 120 秒，可通过 `wait_sec` 指定 5–150 秒。收到 `status: "running"` 时，用返回的 `taskId` 调用 `codex_wait({ task_id: taskId })`，直到返回 `completed` 或 `failed`。每次等待到期后，后台任务仍会继续运行。
+   - **途中监控与紧急叫停纠偏（重要）**：等待任务时可用较短的 `wait_sec`（如 60–90 秒）定期观察。每次收到 `status: "running"` 时，立即检查返回的 `recentActivity` 动态与耗时。一旦发现某一路 Codex 出现钻牛角尖苗头（例如反复跑多轮自检命令、大面积重构非目标文件、堆砌冗余门禁/哈希校验或偏离核心需求），**立刻调用 `codex_cancel({ task_id })` 单独叫停该路**。确认叫停后，用 `codex_resume`（传入保留下来的 `codexSessionId`）下达简明纠偏指令。若收到 `cancelState: "lost"`，需提示后台进程是否已停止仍未知。
+   - `codex_run`、`codex_resume` 和 `codex_wait` 的 `wait_sec` 范围为 0–150 秒，默认 120 秒。多路并行派单时，用 `wait_sec: 0` 立即拿到 `taskId` 并连续派发，再用每路的 `taskId` 分别调用 `codex_wait({ task_id: taskId })`，直到返回 `completed`、`failed` 或 `lost`。等待到期并返回 `status: "running"` 时，后台任务仍会继续运行。
    - 同一任务的后续修改、按测试报错修复 Bug，优先调用 `codex_resume` 续接上一步返回的 `taskId` 或 `codexSessionId`，保留上下文连续性。
    - 默认**不要**在工具参数中硬编码 `model`、`provider` 或 `reasoning_effort`，让服务端自动读取「GPT 子代理模型面板」中的共享配置（除非用户在对话中明确指定临时更换）。
 

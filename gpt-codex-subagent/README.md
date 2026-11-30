@@ -12,7 +12,8 @@
 - **Codex CLI 子代理工具**：
   - `codex_run`：调用本地 `codex exec` 启动新编码子代理会话（通过 `stdin` 传参，完整兼容 Windows 多行与特殊字符）。
   - `codex_resume`：传入面板任务 ID 或 Codex UUID，调用 `codex exec resume` 续接原会话。
-  - `codex_wait`：使用 `task_id` 等待后台任务。`codex_run`、`codex_resume`、`codex_wait` 的 `wait_sec` 默认 120 秒，可设为 5–150 秒；收到 `status: "running"` 时，用同一 `taskId` 继续等待。任务结束后，脱敏完整输出保存在数据目录的 `outputs/<taskId>.txt`。
+  - `codex_wait`：使用 `task_id` 等待后台任务。`codex_run`、`codex_resume`、`codex_wait` 的 `wait_sec` 范围为 0–150 秒，默认 120 秒。多路并行派单时，可用 `wait_sec: 0` 立即拿到 `taskId` 并连续派发，再按各自的 `taskId` 调用 `codex_wait`。收到 `status: "running"` 时，可用同一 `taskId` 继续等待。任务结束后，脱敏完整输出保存在数据目录的 `outputs/<taskId>.txt`。
+  - `codex_cancel`：叫停任务。收到 `cancelState: "lost"` 时，需提示后台进程是否已停止仍未知。
   - `codex_status`：查看当前生效配置与最近任务记录。
 - **自动分工规则 (`rules/AGENTS.md`)**：
   - 插件开启时，Gemini 负责规划、探索、Review 与测试验收，实质代码编写外包给 GPT 子代理；关闭插件即可随时恢复全 Gemini 模式。
