@@ -2,6 +2,15 @@
 
 本仓库完整记录 `gpt-codex-subagent` 与 `claude-code-subagent` 历经多轮实战评测与红队边界测试后的迭代加固历史。
 
+## Round 4 — 接口 ID 防撞、完成校验、续接提供商锁定与会话互斥（`gpt-codex-subagent v1.3.2` / `claude-code-subagent v1.1.2`）
+
+- **Claude 新建接口防覆盖**：修复新建 `Work East` 与 `Work-East` 生成相同 ID 覆盖旧配置的问题，仅明确编辑已有 ID 时才允许更新。
+- **未完成退出防误判**：CLI 仅发出启动事件即以退出码 `0` 结束时，不再误判为 `completed` 或把启动 JSON 当作最终答复，统一失败并提示“结果不完整”。
+- **Codex 续接提供商锁定**：任务记录保存稳定 `providerId`，续接默认沿用原任务提供商与模型配置，不再跟随面板当前切换漂移。
+- **跨窗口取消状态细分**：其他活跃窗口持有进程时，取消返回 `cancelState: "other_instance"`（提示在启动窗口取消），不再误报为 `lost`。
+- **同会话并发 `resume` 互斥**：两款插件均对同一会话的并发续接加原子互斥锁，独立会话仍可自由并行。
+- **长期运行细节**：Codex 清理历史同步删除对应 `outputs/*.txt`；限制运行中 `rawStdout` / `rawStderr` 内存尾部缓冲上限为 16 KB；`lost` 任务不受 Codex 面板最近 100 条展示截断。
+
 ## Round 3 — 持久化 `lost` 失联状态、私有临时目录清理与跨窗口等待（`gpt-codex-subagent v1.3.1` / `claude-code-subagent v1.1.1`）
 
 - **持久化 `lost` 失联状态**：MCP 进程异常退出导致失去子进程跟踪时，持久化保存 `status: "lost"`，`status` / `wait` / `cancel` 均明确返回失联状态并提示“后台子进程是否停止仍未知”，不再误报为 `already_finished`。

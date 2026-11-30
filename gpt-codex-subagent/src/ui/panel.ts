@@ -28,7 +28,7 @@ const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "max", label: "max" },
 ];
 
-const app = new App({ name: "GPT 子代理模型面板", version: "1.3.1" }, {});
+const app = new App({ name: "GPT 子代理模型面板", version: "1.3.2" }, {});
 
 let state: PanelState | null = null;
 let filterText = "";

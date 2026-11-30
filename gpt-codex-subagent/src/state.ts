@@ -199,28 +199,30 @@ export class StateStore {
     if (!this.readTasks().some((task) => task.status === "running" && !ownerIsAlive(task.instanceId))) return;
     withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
-      const stale = tasks.filter((task) => task.status === "running" && !ownerIsAlive(task.instanceId));
-      if (stale.length === 0) return;
-
-      const now = Date.now();
       const secrets = this.knownSecrets();
-      for (const task of stale) {
-        task.status = "lost";
-        task.finishedAt = new Date(now).toISOString();
-        task.durationSec = Math.max(0, (now - Date.parse(task.startedAt)) / 1000);
-        task.error = "负责运行任务的 MCP 进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
-        task.outputFile = this.taskOutputPath(task.taskId);
-        fs.mkdirSync(path.dirname(task.outputFile), { recursive: true });
-        try {
-          fs.writeFileSync(task.outputFile, scrubSecrets(task.error, secrets), {
-            encoding: "utf8", mode: 0o600, flag: "wx",
-          });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        }
-      }
-      this.writeTasks(tasks, secrets);
+      if (this.markStaleRunningTasks(tasks, secrets)) this.writeTasks(tasks, secrets);
     });
+  }
+
+  private markStaleRunningTasks(tasks: SubagentTask[], secrets: string[]): boolean {
+    const stale = tasks.filter((task) => task.status === "running" && !ownerIsAlive(task.instanceId));
+    const now = Date.now();
+    for (const task of stale) {
+      task.status = "lost";
+      task.finishedAt = new Date(now).toISOString();
+      task.durationSec = Math.max(0, (now - Date.parse(task.startedAt)) / 1000);
+      task.error = "负责运行任务的 MCP 进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
+      task.outputFile = this.taskOutputPath(task.taskId);
+      fs.mkdirSync(path.dirname(task.outputFile), { recursive: true });
+      try {
+        fs.writeFileSync(task.outputFile, scrubSecrets(task.error, secrets), {
+          encoding: "utf8", mode: 0o600, flag: "wx",
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
+    return stale.length > 0;
   }
 
   readCodexAuthKey(): string | null {
@@ -853,7 +855,7 @@ export class StateStore {
 
   sanitizeTask(task: SubagentTask, secrets: string[]): SubagentTask {
     const safe = { ...task };
-    const fields = ["model", "provider", "reasoningEffort", "workdir", "promptPreview", "summary", "error", "codexSessionId", "parentSessionId"] as const;
+    const fields = ["model", "provider", "providerId", "reasoningEffort", "workdir", "promptPreview", "summary", "error", "codexSessionId", "parentSessionId"] as const;
     for (const field of fields) {
       if (typeof safe[field] === "string") safe[field] = scrubSecrets(safe[field], secrets);
     }
@@ -890,6 +892,23 @@ export class StateStore {
     this.upsertTask(task, secrets);
   }
 
+  registerTaskStart(task: SubagentTask, secrets: string[], exclusiveSessionId?: string): void {
+    withFileLock(this.tasksPath, () => {
+      const tasks = this.readTasks();
+      const cleaned = this.markStaleRunningTasks(tasks, secrets);
+      if (exclusiveSessionId) {
+        const conflict = tasks.find((existing) => existing.status === "running" &&
+          (existing.codexSessionId === exclusiveSessionId || existing.parentSessionId === exclusiveSessionId));
+        if (conflict) {
+          if (cleaned) this.writeTasks(tasks, secrets);
+          throw new Error(`会话 ${exclusiveSessionId} 已有正在运行的任务（任务 ID: ${conflict.taskId}），请等待其完成或先取消后再续接`);
+        }
+      }
+      tasks.unshift(task);
+      this.writeTasks(tasks, secrets);
+    });
+  }
+
   upsertTask(task: SubagentTask, secrets = this.knownSecrets()): void {
     withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
@@ -916,9 +935,19 @@ export class StateStore {
         scope === "lost"
           ? task.status === "lost"
           : task.status === "completed" || task.status === "failed";
-      const remaining = tasks.filter((task) => !shouldRemove(task));
+      const removed: SubagentTask[] = [];
+      const remaining = tasks.filter((task) => {
+        if (!shouldRemove(task)) return true;
+        removed.push(task);
+        return false;
+      });
       this.writeTasks(remaining, this.knownSecrets());
-      return tasks.length - remaining.length;
+      for (const task of removed) {
+        try {
+          fs.rmSync(this.taskOutputPath(task.taskId), { force: true });
+        } catch {}
+      }
+      return removed.length;
     });
   }
 

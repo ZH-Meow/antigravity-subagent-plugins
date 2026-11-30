@@ -40,7 +40,7 @@ function dataDir(): string {
 
 const store = new StateStore(path.resolve(dataDir()));
 const launchSpec = detectClaudeBinary();
-const server = new McpServer({ name: "claude-code-subagent", version: "1.1.1" });
+const server = new McpServer({ name: "claude-code-subagent", version: "1.1.2" });
 const runningTasks = new Map<string, { pending: Promise<TaskRecord>; control: RunningTaskControl }>();
 
 function panelState() {
@@ -166,6 +166,11 @@ server.registerTool("claude_cancel", {
   const safe = store.sanitizeTask(task);
   if (task.status === "completed" || task.status === "failed") {
     return reply("任务已结束。", { ...safe, ok: true, cancelState: "already_finished" });
+  }
+  if (task.status === "running" && !running) {
+    return reply("该任务正在由另一个活跃窗口运行，请在启动该任务的窗口中取消。", {
+      ...safe, ok: false, cancelState: "other_instance",
+    }, true);
   }
   if (task.status === "lost" || !running || !running.control.cancel(reason)) {
     return reply("已失去该任务的进程控制权，后台子进程是否已停止仍未知。", {

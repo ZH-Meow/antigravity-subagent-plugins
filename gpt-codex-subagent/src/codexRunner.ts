@@ -315,20 +315,20 @@ export async function executeCodexTask(
   const providers = store.getAllProviders(codexProviders, override);
   const effective = store.resolveEffective(override, codexDefault, providers);
 
-  const chosenModel = options.model?.trim() || effective.model;
-  const chosenProvider = options.provider?.trim() || effective.provider;
+  const chosenModel = options.model?.trim() || previousTask?.model || effective.model;
+  const chosenProvider = options.provider?.trim() || previousTask?.providerId || effective.provider;
   const chosenEffort =
-    options.reasoningEffort?.trim() || effective.reasoningEffort;
+    options.reasoningEffort?.trim() || previousTask?.reasoningEffort || effective.reasoningEffort;
 
   const customEndpoint = store.findCustomEndpoint(chosenProvider);
 
   const shouldPassProvider =
-    Boolean(options.provider?.trim()) || override.provider !== null;
+    Boolean(options.provider?.trim() || previousTask?.providerId) || override.provider !== null;
   const shouldPassEffort =
-    Boolean(options.reasoningEffort?.trim()) ||
+    Boolean(options.reasoningEffort?.trim() || previousTask?.reasoningEffort) ||
     override.reasoningEffort !== null;
   const shouldPassModel =
-    Boolean(options.model?.trim()) || override.model !== null;
+    Boolean(options.model?.trim() || previousTask?.model) || override.model !== null;
 
   const launchSecrets = [
     ...store.knownSecrets(),
@@ -344,6 +344,7 @@ export async function executeCodexTask(
     status: "running",
     model: chosenModel,
     provider: customEndpoint ? customEndpoint.name : chosenProvider,
+    providerId: chosenProvider,
     reasoningEffort: chosenEffort,
     isResume,
     sandbox,
@@ -374,7 +375,7 @@ export async function executeCodexTask(
   };
 
   if (!launchSpec.available) {
-    store.upsertTask(task, launchSecrets);
+    store.registerTaskStart(task, launchSecrets, isResume ? targetCodexSessionId : undefined);
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets));
     const error = "未找到本地 Codex CLI (" + launchSpec.displayHint + ")";
     return finish("", error, -1, error);
@@ -433,7 +434,7 @@ export async function executeCodexTask(
   }
 
   const timeoutMs = Math.max(30, options.timeoutSec ?? 600) * 1000;
-  store.upsertTask(task, launchSecrets);
+  store.registerTaskStart(task, launchSecrets, isResume ? targetCodexSessionId : undefined);
 
   return await new Promise<RunCodexResult>((resolve, reject) => {
     const launchError = (error: unknown) => "启动 Codex 进程失败: " +
@@ -455,9 +456,11 @@ export async function executeCodexTask(
       return;
     }
 
+    const MAX_TAIL = 16_384;
     let stdoutBuf = "";
     let rawStdout = "";
     let rawStderr = "";
+    let sawTurnCompleted = false;
     const agentMessages: string[] = [];
     const jsonErrors: string[] = [];
     const recentActivity: string[] = [];
@@ -490,7 +493,9 @@ export async function executeCodexTask(
           try {
             process.kill(-pid, signal);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ESRCH") rawStderr += "\n" + String(error);
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+              rawStderr = (rawStderr + "\n" + String(error)).slice(-MAX_TAIL);
+            }
           }
         };
         signalGroup("SIGTERM");
@@ -525,6 +530,7 @@ export async function executeCodexTask(
       if (!trimmed) return;
       try {
         const ev = JSON.parse(trimmed) as Record<string, unknown>;
+        if (ev.type === "turn.completed") sawTurnCompleted = true;
         const sid = extractSessionIdFromJsonEvent(ev);
         if (sid && task.codexSessionId !== sid) {
           task.codexSessionId = sid;
@@ -550,7 +556,7 @@ export async function executeCodexTask(
 
     child.stdout.setEncoding("utf8").on("data", (text: string) => {
       if (settled) return;
-      rawStdout += text;
+      rawStdout = (rawStdout + text).slice(-MAX_TAIL);
       stdoutBuf += text;
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
@@ -560,7 +566,7 @@ export async function executeCodexTask(
     });
 
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
-      if (!settled) rawStderr += text;
+      if (!settled) rawStderr = (rawStderr + text).slice(-MAX_TAIL);
     });
 
     const settle = (code: number | null, processError?: string) => {
@@ -574,13 +580,16 @@ export async function executeCodexTask(
         lastMessage = fs.readFileSync(lastMessageFile, "utf8").trim();
         fs.unlinkSync(lastMessageFile);
       } catch {}
-      const output = lastMessage || agentMessages.join("\n\n").trim() || rawStdout.trim();
-      const stderr = rawStderr.trim() || processError || "";
-      const error = cancelReason
+      const output = lastMessage || agentMessages.join("\n\n").trim();
+      const stderr = rawStderr.trim() || processError || (code !== 0 ? rawStdout.trim() : "");
+      let error = cancelReason
         ? cancelReason
         : timedOut
           ? "任务超时（超过 " + Math.round(timeoutMs / 1000) + " 秒）"
           : processError ?? (jsonErrors.join("; ") || undefined);
+      if (code === 0 && error === undefined && !sawTurnCompleted && !output) {
+        error = "Codex 进程已退出但结果不完整（未收到完成事件或最终回复）";
+      }
       try {
         resolve(finish(output, stderr, code, error));
       } catch (error) {

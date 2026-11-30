@@ -193,14 +193,21 @@ export class StateStore {
     const baseUrl = normalizeAnthropicBaseUrl(input.baseUrl);
     if (!baseUrl) throw new Error("无效的 Anthropic 接口 URL");
     const name = text(input.name);
-    const slug = (input.id ?? name ?? new URL(baseUrl).host).toLowerCase().replace(/^panel_/, "")
+    const requestedId = input.id?.trim();
+    const slug = (name ?? new URL(baseUrl).host).toLowerCase().replace(/^panel_/, "")
       .replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || generateTaskId();
-    const id = `panel_${slug}`;
+    const baseId = `panel_${slug}`;
     const apiKey = text(input.apiKey);
     const apiKeyEnv = text(input.apiKeyEnv);
     if (apiKeyEnv && !API_KEY_ENV_PATTERN.test(apiKeyEnv)) throw new Error("无效的 API Key 环境变量名");
     return this.changeConfig((config) => {
-      const existing = config.customEndpoints.find((endpoint) => endpoint.id === id);
+      const existing = requestedId ? config.customEndpoints.find((endpoint) => endpoint.id === requestedId) : undefined;
+      let id = existing?.id ?? baseId;
+      if (!existing) {
+        for (let suffix = 2; config.customEndpoints.some((endpoint) => endpoint.id === id); suffix++) {
+          id = `${baseId}_${suffix}`;
+        }
+      }
       const sameUrl = existing?.baseUrl === baseUrl;
       const keepSecret = sameUrl && !apiKey && !apiKeyEnv;
       const endpoint: CustomEndpointStored = {
@@ -271,9 +278,18 @@ export class StateStore {
     return /^[a-z\d_-]+$/i.test(taskId) ? path.join(this.outputsDir, `${taskId}.txt`) : undefined;
   }
 
-  private mutateTask(task: TaskRecord, output?: string): void {
+  private mutateTask(task: TaskRecord, output?: string, exclusiveSessionId?: string): void {
     withFileLock(this.tasksFile, () => {
       const tasks = this.loadTasks();
+      if (exclusiveSessionId) {
+        const changed = this.markOrphanTasks(tasks);
+        const conflict = tasks.find((item) => item.taskId !== task.taskId && item.status === "running"
+          && (item.claudeSessionId === exclusiveSessionId || item.parentSessionId === exclusiveSessionId));
+        if (conflict) {
+          if (changed) writeJsonAtomic(this.tasksFile, tasks);
+          throw new Error(`会话 ${exclusiveSessionId} 已有正在运行的任务（任务 ID: ${conflict.taskId}），请等待其完成或先取消后再续接`);
+        }
+      }
       const index = tasks.findIndex((item) => item.taskId === task.taskId);
       if (index >= 0) tasks[index] = { ...tasks[index], ...task };
       else tasks.unshift(task);
@@ -294,23 +310,30 @@ export class StateStore {
     return readJson<TaskRecord[]>(this.tasksFile, true) ?? [];
   }
 
+  private isOrphan(task: TaskRecord) {
+    return task.status === "running" && task.instanceId
+      && pidExited(Number(task.instanceId.split("_", 1)[0]));
+  }
+
+  private markOrphanTasks(tasks: TaskRecord[]): boolean {
+    const finishedAt = new Date().toISOString();
+    let changed = false;
+    for (const task of tasks) {
+      if (!this.isOrphan(task)) continue;
+      task.status = "lost";
+      task.finishedAt = finishedAt;
+      task.error = "负责运行任务的 MCP 服务进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
+      changed = true;
+    }
+    return changed;
+  }
+
   private readTasks(): TaskRecord[] {
     const tasks = this.loadTasks();
-    const isOrphan = (task: TaskRecord) => task.status === "running" && task.instanceId
-      && pidExited(Number(task.instanceId.split("_", 1)[0]));
-    if (!tasks.some(isOrphan)) return tasks;
+    if (!tasks.some(this.isOrphan)) return tasks;
     return withFileLock(this.tasksFile, () => {
       const current = this.loadTasks();
-      const finishedAt = new Date().toISOString();
-      let changed = false;
-      for (const task of current) {
-        if (!isOrphan(task)) continue;
-        task.status = "lost";
-        task.finishedAt = finishedAt;
-        task.error = "负责运行任务的 MCP 服务进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
-        changed = true;
-      }
-      if (changed) writeJsonAtomic(this.tasksFile, current);
+      if (this.markOrphanTasks(current)) writeJsonAtomic(this.tasksFile, current);
       return current;
     });
   }
@@ -322,8 +345,8 @@ export class StateStore {
     }
   }
 
-  recordTaskStart(task: TaskRecord): void {
-    this.mutateTask(task);
+  recordTaskStart(task: TaskRecord, exclusiveSessionId?: string): void {
+    this.mutateTask(task, undefined, exclusiveSessionId);
   }
 
   recordTaskFinish(task: TaskRecord, output: string, secrets: Iterable<string> = this.knownSecrets()): TaskRecord {

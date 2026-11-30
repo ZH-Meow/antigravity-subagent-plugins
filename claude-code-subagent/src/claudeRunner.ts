@@ -159,7 +159,7 @@ export async function executeClaudeTask(
       process.once("exit", cleanupSettings);
       fs.writeFileSync(overrideSettingsFile, JSON.stringify({ env: settingsEnv }), { mode: 0o600 });
     }
-    store.recordTaskStart(store.sanitizeTask(task, secrets));
+    store.recordTaskStart(store.sanitizeTask(task, secrets), sessionId);
     child = spawn(launchSpec.command, args, { cwd: workdir, env, shell: false, windowsHide: true, detached: !WINDOWS });
   } catch (error) {
     cleanupSettings();
@@ -168,6 +168,7 @@ export async function executeClaudeTask(
   const recentActivity: string[] = [];
   const assistantText: string[] = [];
   let result: string | undefined;
+  let sawResultEvent = false;
   let resultError = false;
   let processError: string | undefined;
   let stderr = "";
@@ -231,6 +232,7 @@ export async function executeClaudeTask(
       }
     }
     if (event.type === "result") {
+      sawResultEvent = true;
       if (typeof event.result === "string") result = event.result;
       resultError = event.is_error === true;
       if (typeof event.total_cost_usd === "number") task.costUsd = event.total_cost_usd;
@@ -267,9 +269,12 @@ export async function executeClaudeTask(
   clearTimeout(timeout);
   await forceKill;
   const output = result?.trim() ? result : assistantText.join("\n\n");
+  const incompleteResult = !sawResultEvent && assistantText.length === 0
+    ? "Claude Code 进程已退出但结果不完整（未收到最终 result 事件或回复内容）"
+    : undefined;
   const failure = stopReason ?? (processError || resultError || exitCode !== 0
     ? processError ?? (stderr.trim() || result || `Claude Code 退出 (${exitCode ?? "signal"})`)
-    : undefined);
+    : incompleteResult);
   const finished = store.recordTaskFinish(store.sanitizeTask({
     ...task, status: failure ? "failed" : "completed", exitCode, cancelled: wasCancelled || undefined,
     finishedAt: new Date().toISOString(), durationSec: Math.round(((Date.now() - Date.parse(task.startedAt)) / 1_000) * 10) / 10,

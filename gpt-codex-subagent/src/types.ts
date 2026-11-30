@@ -89,6 +89,7 @@ export interface SubagentTask {
   status: "running" | "completed" | "failed" | "lost";
   model: string;
   provider: string;
+  providerId?: string;
   reasoningEffort: string;
   isResume: boolean;
   sandbox?: SandboxMode;

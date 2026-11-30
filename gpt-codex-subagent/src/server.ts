@@ -171,7 +171,7 @@ function startTask(options: RunCodexOptions, waitSec: number): Promise<CallToolR
 
 const server = new McpServer({
   name: "gpt-codex-subagent",
-  version: "1.3.1",
+  version: "1.3.2",
 });
 
 // 1. Register MCP App UI HTML resource
@@ -389,27 +389,32 @@ server.registerTool(
     },
   },
   guardTool(async (args) => {
-    const entry = runningTasks.get(args.task_id);
     const existing = store.findTaskById(args.task_id);
     if (!existing) throw new Error(`找不到任务：${args.task_id}`);
-    const lost = existing.status === "lost" || (existing.status === "running" && !entry?.control);
-    if (lost || existing.status !== "running") {
+    const entry = runningTasks.get(args.task_id);
+    if (existing.status !== "running" || !entry?.control) {
+      const cancelState = existing.status === "lost" ? "lost"
+        : existing.status === "running" ? "other_instance"
+          : "already_finished";
+      const finished = cancelState === "already_finished";
       return {
-        isError: lost,
-        content: [{ type: "text", text: lost
+        isError: !finished,
+        content: [{ type: "text", text: cancelState === "lost"
           ? "已失去该任务的进程控制权，后台子进程是否已停止仍未知"
-          : `任务 ${args.task_id} 已结束，无需叫停。` }],
+          : cancelState === "other_instance"
+            ? "该任务正在由另一个活跃窗口运行，请在启动该任务的窗口中取消"
+            : `任务 ${args.task_id} 已结束，无需叫停。` }],
         structuredContent: {
-          ok: !lost,
+          ok: finished,
           cancelled: false,
-          cancelState: lost ? "lost" : "already_finished",
+          cancelState,
           status: existing.status,
           taskId: existing.taskId,
           codexSessionId: existing.codexSessionId ?? null,
         },
       };
     }
-    if (!entry?.control?.cancel(args.reason)) {
+    if (!entry.control.cancel(args.reason)) {
       throw new Error(`无法发出任务 ${args.task_id} 的叫停信号，请用 codex_wait 查询结果。`);
     }
     const timer = new AbortController();
