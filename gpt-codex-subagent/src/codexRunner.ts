@@ -117,6 +117,7 @@ export interface RunCodexOptions {
   skipGitRepoCheck?: boolean;
   timeoutSec?: number;
   resumeSessionId?: string;
+  allowTakeover?: boolean;
   onTaskStarted?: (task: SubagentTask, control?: RunningTaskControl) => void;
 }
 
@@ -315,20 +316,33 @@ export async function executeCodexTask(
   const providers = store.getAllProviders(codexProviders, override);
   const effective = store.resolveEffective(override, codexDefault, providers);
 
-  const chosenModel = options.model?.trim() || previousTask?.model || effective.model;
-  const chosenProvider = options.provider?.trim() || previousTask?.providerId || effective.provider;
-  const chosenEffort =
-    options.reasoningEffort?.trim() || previousTask?.reasoningEffort || effective.reasoningEffort;
+  const requestedModel = options.model?.trim();
+  const requestedProvider = options.provider?.trim();
+  const requestedEffort = options.reasoningEffort?.trim();
+  let previousProviderId = previousTask?.providerId;
+  if (previousTask && !requestedProvider && !previousProviderId) {
+    const previousProvider = previousTask.provider;
+    const matches = [...new Set(providers
+      .filter((provider) => provider.id === previousProvider || provider.name === previousProvider)
+      .map((provider) => provider.id))];
+    if (matches.length !== 1) {
+      throw new Error(`旧任务记录（${previousTask.taskId}）缺少稳定提供商 ID，且无法按名称「${previousProvider}」唯一匹配当前接口，请在 codex_resume 中显式传入 provider 参数`);
+    }
+    previousProviderId = matches[0];
+  }
 
+  const chosenModel = requestedModel || previousTask?.model || effective.model;
+  const chosenProvider = requestedProvider || previousProviderId || effective.provider;
+  const chosenEffort = requestedEffort || previousTask?.reasoningEffort || effective.reasoningEffort;
   const customEndpoint = store.findCustomEndpoint(chosenProvider);
 
-  const shouldPassProvider =
-    Boolean(options.provider?.trim() || previousTask?.providerId) || override.provider !== null;
-  const shouldPassEffort =
-    Boolean(options.reasoningEffort?.trim() || previousTask?.reasoningEffort) ||
-    override.reasoningEffort !== null;
-  const shouldPassModel =
-    Boolean(options.model?.trim() || previousTask?.model) || override.model !== null;
+  const shouldPassModel = Boolean(requestedModel) ||
+    (previousTask ? previousTask.modelExplicit !== false : override.model !== null);
+  const shouldPassProvider = Boolean(requestedProvider) || (previousTask
+    ? previousTask.providerExplicit !== false || (override.provider !== null && override.provider !== chosenProvider)
+    : override.provider !== null);
+  const shouldPassEffort = Boolean(requestedEffort) ||
+    (previousTask ? previousTask.effortExplicit !== false : override.reasoningEffort !== null);
 
   const launchSecrets = [
     ...store.knownSecrets(),
@@ -346,6 +360,9 @@ export async function executeCodexTask(
     provider: customEndpoint ? customEndpoint.name : chosenProvider,
     providerId: chosenProvider,
     reasoningEffort: chosenEffort,
+    modelExplicit: shouldPassModel,
+    providerExplicit: shouldPassProvider,
+    effortExplicit: shouldPassEffort,
     isResume,
     sandbox,
     parentSessionId,
@@ -375,7 +392,7 @@ export async function executeCodexTask(
   };
 
   if (!launchSpec.available) {
-    store.registerTaskStart(task, launchSecrets, isResume ? targetCodexSessionId : undefined);
+    store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover);
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets));
     const error = "未找到本地 Codex CLI (" + launchSpec.displayHint + ")";
     return finish("", error, -1, error);
@@ -397,10 +414,12 @@ export async function executeCodexTask(
     if (shouldPassModel && chosenModel) {
       args.push("-m", chosenModel);
     }
-    if (customEndpoint) {
-      appendCustomEndpointConfigArgs(args, customEndpoint, childEnv);
-    } else if (shouldPassProvider && chosenProvider) {
-      args.push("-c", `model_provider=${escapeTomlString(chosenProvider)}`);
+    if (shouldPassProvider && chosenProvider) {
+      if (customEndpoint) {
+        appendCustomEndpointConfigArgs(args, customEndpoint, childEnv);
+      } else {
+        args.push("-c", `model_provider=${escapeTomlString(chosenProvider)}`);
+      }
     }
     if (shouldPassEffort && chosenEffort) {
       args.push(
@@ -434,7 +453,7 @@ export async function executeCodexTask(
   }
 
   const timeoutMs = Math.max(30, options.timeoutSec ?? 600) * 1000;
-  store.registerTaskStart(task, launchSecrets, isResume ? targetCodexSessionId : undefined);
+  store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover);
 
   return await new Promise<RunCodexResult>((resolve, reject) => {
     const launchError = (error: unknown) => "启动 Codex 进程失败: " +
@@ -587,8 +606,8 @@ export async function executeCodexTask(
         : timedOut
           ? "任务超时（超过 " + Math.round(timeoutMs / 1000) + " 秒）"
           : processError ?? (jsonErrors.join("; ") || undefined);
-      if (code === 0 && error === undefined && !sawTurnCompleted && !output) {
-        error = "Codex 进程已退出但结果不完整（未收到完成事件或最终回复）";
+      if (code === 0 && error === undefined && !sawTurnCompleted) {
+        error = "Codex 进程已退出但结果不完整（未收到 turn.completed 完成事件）";
       }
       try {
         resolve(finish(output, stderr, code, error));

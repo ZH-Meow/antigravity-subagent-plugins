@@ -40,7 +40,7 @@ function dataDir(): string {
 
 const store = new StateStore(path.resolve(dataDir()));
 const launchSpec = detectClaudeBinary();
-const server = new McpServer({ name: "claude-code-subagent", version: "1.1.2" });
+const server = new McpServer({ name: "claude-code-subagent", version: "1.1.3" });
 const runningTasks = new Map<string, { pending: Promise<TaskRecord>; control: RunningTaskControl }>();
 
 function panelState() {
@@ -148,9 +148,13 @@ server.registerTool("claude_run", {
 
 server.registerTool("claude_resume", {
   description: "通过任务 ID 或 Claude 会话 UUID 续接任务并提供新指令。已有任务默认沿用其工作目录和权限模式。",
-  inputSchema: { ...launchSchema, session_id: nonempty, workdir: nonempty.optional() },
-}, guardTool(({ session_id, permission_mode, timeout_sec, wait_sec, ...args }) =>
-  startTask({ ...args, resumeSessionId: session_id, permissionMode: permission_mode, timeoutSec: timeout_sec }, wait_sec)));
+  inputSchema: {
+    ...launchSchema, session_id: nonempty, workdir: nonempty.optional(),
+    allow_takeover: z.boolean().optional().default(false)
+      .describe("同会话存在 lost 失联任务时默认拒绝续接。确认原后台进程已停止后传 true 显式接管。"),
+  },
+}, guardTool(({ session_id, allow_takeover, permission_mode, timeout_sec, wait_sec, ...args }) =>
+  startTask({ ...args, resumeSessionId: session_id, allowTakeover: allow_takeover, permissionMode: permission_mode, timeoutSec: timeout_sec }, wait_sec)));
 
 server.registerTool("claude_wait", {
   description: "等待任务完成，单次 0 至 150 秒，默认 120 秒。",

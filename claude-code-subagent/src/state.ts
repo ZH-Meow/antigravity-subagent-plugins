@@ -278,7 +278,7 @@ export class StateStore {
     return /^[a-z\d_-]+$/i.test(taskId) ? path.join(this.outputsDir, `${taskId}.txt`) : undefined;
   }
 
-  private mutateTask(task: TaskRecord, output?: string, exclusiveSessionId?: string): void {
+  private mutateTask(task: TaskRecord, output?: string, exclusiveSessionId?: string, allowTakeover = false): void {
     withFileLock(this.tasksFile, () => {
       const tasks = this.loadTasks();
       if (exclusiveSessionId) {
@@ -288,6 +288,14 @@ export class StateStore {
         if (conflict) {
           if (changed) writeJsonAtomic(this.tasksFile, tasks);
           throw new Error(`会话 ${exclusiveSessionId} 已有正在运行的任务（任务 ID: ${conflict.taskId}），请等待其完成或先取消后再续接`);
+        }
+        if (!allowTakeover) {
+          const lost = tasks.find((item) => item.taskId !== task.taskId && item.status === "lost"
+            && (item.claudeSessionId === exclusiveSessionId || item.parentSessionId === exclusiveSessionId));
+          if (lost) {
+            if (changed) writeJsonAtomic(this.tasksFile, tasks);
+            throw new Error(`会话 ${exclusiveSessionId} 存在已失去跟踪的失联任务（任务 ID: ${lost.taskId}），原后台进程可能仍在运行；请确认原进程已停止后传 allow_takeover: true 显式接管续接`);
+          }
         }
       }
       const index = tasks.findIndex((item) => item.taskId === task.taskId);
@@ -345,8 +353,8 @@ export class StateStore {
     }
   }
 
-  recordTaskStart(task: TaskRecord, exclusiveSessionId?: string): void {
-    this.mutateTask(task, undefined, exclusiveSessionId);
+  recordTaskStart(task: TaskRecord, exclusiveSessionId?: string, allowTakeover = false): void {
+    this.mutateTask(task, undefined, exclusiveSessionId, allowTakeover);
   }
 
   recordTaskFinish(task: TaskRecord, output: string, secrets: Iterable<string> = this.knownSecrets()): TaskRecord {

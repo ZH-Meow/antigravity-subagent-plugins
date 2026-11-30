@@ -2,6 +2,12 @@
 
 本仓库完整记录 `gpt-codex-subagent` 与 `claude-code-subagent` 历经多轮实战评测与红队边界测试后的迭代加固历史。
 
+## Round 5 — 严格协议完成事件校验、失联会话接管门禁与显式覆盖标记（`gpt-codex-subagent v1.3.3` / `claude-code-subagent v1.1.3`）
+
+- **严格协议完成校验**：即使 CLI 输出过进度文本或启动了工具调用，只要在最后一个工具未结束且未收到完成事件（Codex 为 `turn.completed`，Claude 为 `result`）就以退出码 `0` 结束，均强制标为 `failed`（“结果不完整”）。
+- **失联会话续接保护**：当同会话存在未接管的 `lost` 任务时，普通 `resume` 默认拒绝并返回失联任务 ID，防止原 CLI 仍存活时并发写入同一会话；确认原进程已停止后传 `allow_takeover: true` 显式接管。
+- **Codex 显式覆盖区分**：记录 `modelExplicit` / `providerExplicit` / `effortExplicit`，区分继承 CLI 默认与显式指定参数。
+
 ## Round 4 — 接口 ID 防撞、完成校验、续接提供商锁定与会话互斥（`gpt-codex-subagent v1.3.2` / `claude-code-subagent v1.1.2`）
 
 - **Claude 新建接口防覆盖**：修复新建 `Work East` 与 `Work-East` 生成相同 ID 覆盖旧配置的问题，仅明确编辑已有 ID 时才允许更新。

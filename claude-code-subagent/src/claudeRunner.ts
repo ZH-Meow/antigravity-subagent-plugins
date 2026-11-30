@@ -51,6 +51,7 @@ export interface RunClaudeOptions {
   prompt: string;
   workdir?: string;
   resumeSessionId?: string;
+  allowTakeover?: boolean;
   model?: string;
   provider?: string;
   effort?: string;
@@ -159,7 +160,7 @@ export async function executeClaudeTask(
       process.once("exit", cleanupSettings);
       fs.writeFileSync(overrideSettingsFile, JSON.stringify({ env: settingsEnv }), { mode: 0o600 });
     }
-    store.recordTaskStart(store.sanitizeTask(task, secrets), sessionId);
+    store.recordTaskStart(store.sanitizeTask(task, secrets), sessionId, options.allowTakeover);
     child = spawn(launchSpec.command, args, { cwd: workdir, env, shell: false, windowsHide: true, detached: !WINDOWS });
   } catch (error) {
     cleanupSettings();
@@ -269,8 +270,8 @@ export async function executeClaudeTask(
   clearTimeout(timeout);
   await forceKill;
   const output = result?.trim() ? result : assistantText.join("\n\n");
-  const incompleteResult = !sawResultEvent && assistantText.length === 0
-    ? "Claude Code 进程已退出但结果不完整（未收到最终 result 事件或回复内容）"
+  const incompleteResult = !sawResultEvent
+    ? "Claude Code 进程已退出但结果不完整（未收到最终 result 完成事件）"
     : undefined;
   const failure = stopReason ?? (processError || resultError || exitCode !== 0
     ? processError ?? (stderr.trim() || result || `Claude Code 退出 (${exitCode ?? "signal"})`)

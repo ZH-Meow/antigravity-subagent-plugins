@@ -892,7 +892,7 @@ export class StateStore {
     this.upsertTask(task, secrets);
   }
 
-  registerTaskStart(task: SubagentTask, secrets: string[], exclusiveSessionId?: string): void {
+  registerTaskStart(task: SubagentTask, secrets: string[], exclusiveSessionId?: string, allowTakeover = false): void {
     withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
       const cleaned = this.markStaleRunningTasks(tasks, secrets);
@@ -902,6 +902,12 @@ export class StateStore {
         if (conflict) {
           if (cleaned) this.writeTasks(tasks, secrets);
           throw new Error(`会话 ${exclusiveSessionId} 已有正在运行的任务（任务 ID: ${conflict.taskId}），请等待其完成或先取消后再续接`);
+        }
+        const lost = tasks.find((existing) => existing.status === "lost" &&
+          (existing.codexSessionId === exclusiveSessionId || existing.parentSessionId === exclusiveSessionId));
+        if (lost && !allowTakeover) {
+          if (cleaned) this.writeTasks(tasks, secrets);
+          throw new Error(`会话 ${exclusiveSessionId} 存在已失去跟踪的失联任务（任务 ID: ${lost.taskId}），原后台进程可能仍在运行；请确认原进程已停止后传 allow_takeover: true 显式接管续接`);
         }
       }
       tasks.unshift(task);

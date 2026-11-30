@@ -91,6 +91,9 @@ export interface SubagentTask {
   provider: string;
   providerId?: string;
   reasoningEffort: string;
+  modelExplicit?: boolean;
+  providerExplicit?: boolean;
+  effortExplicit?: boolean;
   isResume: boolean;
   sandbox?: SandboxMode;
   parentSessionId?: string;
