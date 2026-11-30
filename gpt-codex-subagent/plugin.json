@@ -1,7 +1,7 @@
 {
   "name": "gpt-codex-subagent",
   "displayName": "GPT 子代理 (Codex)",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "调用本地 Codex CLI 作为 GPT 编程子代理，将代码编写外包给 GPT，并在侧边栏提供可视化模型切换与子代理任务监控面板。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

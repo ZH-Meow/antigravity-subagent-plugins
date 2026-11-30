@@ -2,6 +2,12 @@
 
 本仓库完整记录 `gpt-codex-subagent` 与 `claude-code-subagent` 历经多轮实战评测与红队边界测试后的迭代加固历史。
 
+## Round 6 — 不可复用接口 ID、失联接管闭环与旧记录模型确认（`gpt-codex-subagent v1.3.4` / `claude-code-subagent v1.1.4`）
+
+- **不可复用接口 ID**：两款插件新建自定义接口均分配带随机后缀的不可复用 ID（`panel_<slug>_<6-hex>`）并记录 `deletedEndpointIds`；删除接口后同名重建不再复用旧 ID，续接引用已删接口的旧任务会明确报错要求重新指定 `provider`。
+- **失联接管闭环**：传 `allow_takeover: true` 接管成功后，自动在原 `lost` 记录写入 `takenOverByTaskId`，使其继续保留在历史中可供核对，同时解除后续普通续接的阻塞。
+- **旧记录模型确认**：Codex 对 `<= 1.3.2` 缺少 `modelExplicit` 的旧记录，首次续接提示明确选择 `model: "inherit"` 或具体模型名。
+
 ## Round 5 — 严格协议完成事件校验、失联会话接管门禁与显式覆盖标记（`gpt-codex-subagent v1.3.3` / `claude-code-subagent v1.1.3`）
 
 - **严格协议完成校验**：即使 CLI 输出过进度文本或启动了工具调用，只要在最后一个工具未结束且未收到完成事件（Codex 为 `turn.completed`，Claude 为 `result`）就以退出码 `0` 结束，均强制标为 `failed`（“结果不完整”）。

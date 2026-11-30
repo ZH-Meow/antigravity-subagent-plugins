@@ -391,6 +391,9 @@ export class StateStore {
           )
         : [],
       customEndpoints: endpoints,
+      deletedEndpointIds: Array.isArray(parsed?.deletedEndpointIds)
+        ? parsed.deletedEndpointIds.filter((id) => typeof id === "string")
+        : [],
       updatedAt:
         typeof parsed?.updatedAt === "string" ? parsed.updatedAt : null,
     };
@@ -436,17 +439,14 @@ export class StateStore {
         }
       })();
 
-    const id = existing
-      ? existing.id
-      : sanitizeEndpointId(input.id || displayName);
-
-    // Avoid accidental ID collision when creating new endpoint
-    let finalId = id;
+    let finalId = existing?.id ?? "";
     if (!existing) {
-      let suffix = 2;
-      while (current.customEndpoints.some((ep) => ep.id === finalId)) {
-        finalId = `${id}_${suffix++}`;
-      }
+      const baseId = sanitizeEndpointId(input.id || displayName);
+      const usedIds = new Set(current.deletedEndpointIds);
+      for (const endpoint of current.customEndpoints) usedIds.add(endpoint.id);
+      do {
+        finalId = `${baseId}_${crypto.randomBytes(3).toString("hex")}`;
+      } while (usedIds.has(finalId));
     }
 
     const sameAddress = existing?.baseUrl === normalizedUrl;
@@ -511,6 +511,7 @@ export class StateStore {
       (ep) => ep.id !== id,
     );
     if (current.customEndpoints.length === before) return false;
+    current.deletedEndpointIds.push(id);
     if (current.provider === id) {
       current.provider = null;
     }
@@ -572,6 +573,7 @@ export class StateStore {
       reasoningEffort: null,
       customModels: current.customModels,
       customEndpoints: current.customEndpoints,
+      deletedEndpointIds: current.deletedEndpointIds,
       updatedAt: new Date().toISOString(),
     };
     writeJsonAtomic(this.configPath, next);
@@ -903,12 +905,13 @@ export class StateStore {
           if (cleaned) this.writeTasks(tasks, secrets);
           throw new Error(`会话 ${exclusiveSessionId} 已有正在运行的任务（任务 ID: ${conflict.taskId}），请等待其完成或先取消后再续接`);
         }
-        const lost = tasks.find((existing) => existing.status === "lost" &&
+        const lost = tasks.filter((existing) => existing.status === "lost" && !existing.takenOverByTaskId &&
           (existing.codexSessionId === exclusiveSessionId || existing.parentSessionId === exclusiveSessionId));
-        if (lost && !allowTakeover) {
+        if (lost.length && !allowTakeover) {
           if (cleaned) this.writeTasks(tasks, secrets);
-          throw new Error(`会话 ${exclusiveSessionId} 存在已失去跟踪的失联任务（任务 ID: ${lost.taskId}），原后台进程可能仍在运行；请确认原进程已停止后传 allow_takeover: true 显式接管续接`);
+          throw new Error(`会话 ${exclusiveSessionId} 存在已失去跟踪的失联任务（任务 ID: ${lost[0].taskId}），原后台进程可能仍在运行；请确认原进程已停止后传 allow_takeover: true 显式接管续接`);
         }
+        for (const lostTask of lost) lostTask.takenOverByTaskId = task.taskId;
       }
       tasks.unshift(task);
       this.writeTasks(tasks, secrets);

@@ -40,7 +40,7 @@ function dataDir(): string {
 
 const store = new StateStore(path.resolve(dataDir()));
 const launchSpec = detectClaudeBinary();
-const server = new McpServer({ name: "claude-code-subagent", version: "1.1.3" });
+const server = new McpServer({ name: "claude-code-subagent", version: "1.1.4" });
 const runningTasks = new Map<string, { pending: Promise<TaskRecord>; control: RunningTaskControl }>();
 
 function panelState() {

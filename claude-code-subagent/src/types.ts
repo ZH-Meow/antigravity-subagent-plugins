@@ -90,6 +90,7 @@ export interface SubagentTask {
   instanceId?: string;
   claudeSessionId?: string;
   status: "running" | "completed" | "failed" | "lost";
+  takenOverByTaskId?: string;
   model: string;
   provider: string;
   effort: string;

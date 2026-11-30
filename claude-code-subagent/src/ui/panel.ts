@@ -3,7 +3,7 @@ import type {
   ClaudeEffortLevel, ClaudePermissionMode, CustomEndpointView, ModelCatalogItem, PanelState, SubagentTask,
 } from "../types.js";
 
-const app = new App({ name: "Claude Code 子代理面板", version: "1.1.3" }, {});
+const app = new App({ name: "Claude Code 子代理面板", version: "1.1.4" }, {});
 type ToolArgs = Parameters<typeof app.callServerTool>[0]["arguments"];
 type ConfigUpdate = Partial<Pick<PanelState["override"], "model" | "provider" | "effort" | "permissionMode">> & {
   addCustomModel?: string;

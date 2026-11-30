@@ -57,6 +57,7 @@ export interface SharedConfigOverride {
   reasoningEffort: ReasoningEffort | null;
   customModels: string[];
   customEndpoints: CustomEndpointStored[];
+  deletedEndpointIds: string[];
   updatedAt: string | null;
 }
 
@@ -87,6 +88,7 @@ export interface SubagentTask {
   instanceId?: string;
   codexSessionId?: string;
   status: "running" | "completed" | "failed" | "lost";
+  takenOverByTaskId?: string;
   model: string;
   provider: string;
   providerId?: string;

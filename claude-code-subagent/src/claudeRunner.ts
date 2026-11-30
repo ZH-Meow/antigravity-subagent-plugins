@@ -106,7 +106,10 @@ export async function executeClaudeTask(
   if (!PERMISSION_MODES.includes(permissionMode)) throw new Error("无效的权限模式");
 
   const endpoint = provider === "settings_default" ? undefined : store.findCustomEndpoint(provider);
-  if (provider !== "settings_default" && !endpoint) throw new Error("找不到指定的接口");
+  if (provider !== "settings_default" && !endpoint) {
+    if (sessionId) throw new Error(`原任务使用的自定义接口（${provider}）已删除，请在 claude_resume 中显式传入 provider 参数指定新接口`);
+    throw new Error("找不到指定的接口");
+  }
   const env = { ...process.env };
   const endpointSecret = endpoint ? resolveEndpointSecret(endpoint) : "";
   const taskId = generateTaskId();

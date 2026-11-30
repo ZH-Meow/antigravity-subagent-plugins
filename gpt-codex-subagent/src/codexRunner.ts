@@ -331,13 +331,21 @@ export async function executeCodexTask(
     previousProviderId = matches[0];
   }
 
-  const chosenModel = requestedModel || previousTask?.model || effective.model;
   const chosenProvider = requestedProvider || previousProviderId || effective.provider;
-  const chosenEffort = requestedEffort || previousTask?.reasoningEffort || effective.reasoningEffort;
   const customEndpoint = store.findCustomEndpoint(chosenProvider);
+  if (chosenProvider.startsWith("panel_") && !customEndpoint) {
+    throw new Error(`原任务使用的自定义接口（${chosenProvider}）已删除，请在 codex_resume 中显式传入 provider 参数指定新接口`);
+  }
 
-  const shouldPassModel = Boolean(requestedModel) ||
-    (previousTask ? previousTask.modelExplicit !== false : override.model !== null);
+  if (isResume && previousTask && !requestedModel && previousTask.modelExplicit === undefined) {
+    throw new Error(`旧任务记录（${previousTask.taskId}）未记录当时是否显式指定模型（记录显示为 ${previousTask.model}）。请本次在 codex_resume 中传入 model: "inherit"（沿用 CLI 默认）或传入具体模型名（固定模型），后续续接将自动记住您的选择。`);
+  }
+  const inheritModel = isResume && requestedModel === "inherit";
+  const chosenModel = inheritModel ? effective.model : requestedModel || previousTask?.model || effective.model;
+  const chosenEffort = requestedEffort || previousTask?.reasoningEffort || effective.reasoningEffort;
+
+  const shouldPassModel = !inheritModel && (Boolean(requestedModel) ||
+    (previousTask ? previousTask.modelExplicit === true : override.model !== null));
   const shouldPassProvider = Boolean(requestedProvider) || (previousTask
     ? previousTask.providerExplicit !== false || (override.provider !== null && override.provider !== chosenProvider)
     : override.provider !== null);

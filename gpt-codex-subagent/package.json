@@ -1,6 +1,6 @@
 {
   "name": "gpt-codex-subagent",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "private": true,
   "type": "module",
   "description": "Antigravity MCP plugin wrapping local Codex CLI as a GPT coding subagent with an interactive model & task control panel.",

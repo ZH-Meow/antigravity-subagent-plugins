@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { normalizeAnthropicBaseUrl } from "./modelFetcher.js";
 import { scrubSecrets } from "./secrets.js";
 import type {
@@ -14,6 +14,8 @@ const TASK_LIMIT = 50;
 const INSTANCE_ID = `${process.pid}_${randomUUID()}`;
 export const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const lockWait = new Int32Array(new SharedArrayBuffer(4));
+
+type StoredConfig = SharedConfigOverride & { deletedCustomEndpointIds?: string[] };
 
 function readJson<Value>(file: string, strict = false): Value | undefined {
   try {
@@ -130,15 +132,15 @@ export class StateStore {
     this.readTasks();
   }
 
-  private readConfig(): SharedConfigOverride {
+  private readConfig(): StoredConfig {
     return {
       model: null, provider: null, effort: null, permissionMode: null,
       customModels: [], customEndpoints: [], updatedAt: null,
-      ...readJson<Partial<SharedConfigOverride>>(this.configFile, true),
+      ...readJson<Partial<StoredConfig>>(this.configFile, true),
     };
   }
 
-  private changeConfig<Result>(change: (config: SharedConfigOverride) => Result): Result {
+  private changeConfig<Result>(change: (config: StoredConfig) => Result): Result {
     return withFileLock(this.configFile, () => {
       const config = this.readConfig();
       const result = change(config);
@@ -202,11 +204,18 @@ export class StateStore {
     if (apiKeyEnv && !API_KEY_ENV_PATTERN.test(apiKeyEnv)) throw new Error("无效的 API Key 环境变量名");
     return this.changeConfig((config) => {
       const existing = requestedId ? config.customEndpoints.find((endpoint) => endpoint.id === requestedId) : undefined;
-      let id = existing?.id ?? baseId;
-      if (!existing) {
-        for (let suffix = 2; config.customEndpoints.some((endpoint) => endpoint.id === id); suffix++) {
-          id = `${baseId}_${suffix}`;
-        }
+      let id: string;
+      if (existing) {
+        id = existing.id;
+      } else {
+        const usedIds = new Set([
+          ...config.customEndpoints.map((endpoint) => endpoint.id),
+          ...(config.deletedCustomEndpointIds ?? []),
+          ...this.loadTasks().map((task) => task.provider),
+        ]);
+        do {
+          id = `${baseId}_${randomBytes(3).toString("hex")}`;
+        } while (usedIds.has(id));
       }
       const sameUrl = existing?.baseUrl === baseUrl;
       const keepSecret = sameUrl && !apiKey && !apiKeyEnv;
@@ -227,6 +236,9 @@ export class StateStore {
 
   deleteCustomEndpoint(id: string): void {
     this.changeConfig((config) => {
+      if (config.customEndpoints.some((endpoint) => endpoint.id === id)) {
+        (config.deletedCustomEndpointIds ??= []).push(id);
+      }
       config.customEndpoints = config.customEndpoints.filter((endpoint) => endpoint.id !== id);
       if (config.provider === id) config.provider = null;
     });
@@ -289,13 +301,14 @@ export class StateStore {
           if (changed) writeJsonAtomic(this.tasksFile, tasks);
           throw new Error(`会话 ${exclusiveSessionId} 已有正在运行的任务（任务 ID: ${conflict.taskId}），请等待其完成或先取消后再续接`);
         }
-        if (!allowTakeover) {
-          const lost = tasks.find((item) => item.taskId !== task.taskId && item.status === "lost"
-            && (item.claudeSessionId === exclusiveSessionId || item.parentSessionId === exclusiveSessionId));
-          if (lost) {
+        for (const lost of tasks) {
+          if (lost.taskId === task.taskId || lost.status !== "lost" || lost.takenOverByTaskId
+            || (lost.claudeSessionId !== exclusiveSessionId && lost.parentSessionId !== exclusiveSessionId)) continue;
+          if (!allowTakeover) {
             if (changed) writeJsonAtomic(this.tasksFile, tasks);
             throw new Error(`会话 ${exclusiveSessionId} 存在已失去跟踪的失联任务（任务 ID: ${lost.taskId}），原后台进程可能仍在运行；请确认原进程已停止后传 allow_takeover: true 显式接管续接`);
           }
+          lost.takenOverByTaskId = task.taskId;
         }
       }
       const index = tasks.findIndex((item) => item.taskId === task.taskId);
@@ -391,7 +404,7 @@ export class StateStore {
 
   buildPanelState(claudeAvailable: boolean, claudeBinaryHint: string): PanelState {
     const { settings } = this.readSettings();
-    const { customEndpoints, ...override } = this.readConfig();
+    const { customEndpoints, deletedCustomEndpointIds: _deletedCustomEndpointIds, ...override } = this.readConfig();
     const providers: ProviderInfo[] = [{
       id: DEFAULT_PROVIDER, name: "Claude 默认配置 (~/.claude/settings.json)", baseUrl: settings.baseUrl ?? undefined,
       authMode: settings.hasAuthToken ? "auth_token" : "api_key", isSettingsDefault: true,

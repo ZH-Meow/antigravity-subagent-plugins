@@ -171,7 +171,7 @@ function startTask(options: RunCodexOptions, waitSec: number): Promise<CallToolR
 
 const server = new McpServer({
   name: "gpt-codex-subagent",
-  version: "1.3.3",
+  version: "1.3.4",
 });
 
 // 1. Register MCP App UI HTML resource
@@ -332,14 +332,14 @@ server.registerTool(
         .min(1)
         .describe("发给该子代理会话的后续编程修改指令。"),
       allow_takeover: z.boolean().optional().default(false)
-        .describe("当同会话存在 lost 失联任务时，默认拒绝续接；确认原后台进程已停止后传 true 显式接管。"),
+        .describe("当同会话存在未接管的 lost 失联任务时，默认拒绝续接；确认原后台进程已停止后传 true 显式接管。"),
       workdir: z
         .string()
         .trim()
         .min(1)
         .optional()
         .describe("可选：工作目录路径；留空则沿用原任务的工作目录。"),
-      model: z.string().optional().describe("可选：单次覆盖模型名。"),
+      model: z.string().optional().describe('可传 "inherit" 沿用 CLI 默认模型（不传 -m），或传入具体模型名固定模型。'),
       provider: z.string().optional().describe("可选：单次覆盖提供商。"),
       reasoning_effort: z
         .enum(["low", "medium", "high", "xhigh", "ultra", "max"])
