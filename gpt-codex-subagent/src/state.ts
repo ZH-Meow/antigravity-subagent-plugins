@@ -909,10 +909,14 @@ export class StateStore {
     );
   }
 
-  clearFinishedTasks(): number {
+  clearFinishedTasks(scope: "finished" | "lost" = "finished"): number {
     return withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
-      const remaining = tasks.filter((task) => task.status === "running");
+      const shouldRemove = (task: SubagentTask) =>
+        scope === "lost"
+          ? task.status === "lost"
+          : task.status === "completed" || task.status === "failed";
+      const remaining = tasks.filter((task) => !shouldRemove(task));
       this.writeTasks(remaining, this.knownSecrets());
       return tasks.length - remaining.length;
     });
@@ -930,7 +934,10 @@ export class StateStore {
     );
     const secrets = this.knownSecrets();
     this.cleanupStaleRunningTasks();
-    const tasks = this.readTasks().slice(0, MAX_TASKS).map((task) => {
+    let visibleFinished = 0;
+    const tasks = this.readTasks()
+      .filter((task) => task.status === "running" || task.status === "lost" || ++visibleFinished <= MAX_TASKS)
+      .map((task) => {
       const t = this.sanitizeTask(task, secrets);
       if (t.status === "running") {
         const elapsed = Math.max(

@@ -281,7 +281,7 @@ export class StateStore {
       let finishedCount = 0;
       const removed: TaskRecord[] = [];
       const retained = tasks.filter((item) => {
-        if (item.status === "running" || ++finishedCount <= TASK_LIMIT) return true;
+        if (item.status === "running" || item.status === "lost" || ++finishedCount <= TASK_LIMIT) return true;
         removed.push(item);
         return false;
       });
@@ -345,12 +345,16 @@ export class StateStore {
     return file && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
   }
 
-  clearFinishedTasks(): void {
+  clearFinishedTasks(scope: "finished" | "lost" = "finished"): void {
     this.readTasks();
     withFileLock(this.tasksFile, () => {
       const tasks = this.loadTasks();
-      writeJsonAtomic(this.tasksFile, tasks.filter((task) => task.status === "running"));
-      this.removeOutputs(tasks.filter((task) => task.status !== "running"));
+      const shouldRemove = (task: TaskRecord) =>
+        scope === "lost"
+          ? task.status === "lost"
+          : task.status === "completed" || task.status === "failed";
+      writeJsonAtomic(this.tasksFile, tasks.filter((task) => !shouldRemove(task)));
+      this.removeOutputs(tasks.filter(shouldRemove));
     });
   }
 

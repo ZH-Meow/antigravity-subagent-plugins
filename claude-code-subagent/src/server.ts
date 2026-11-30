@@ -40,7 +40,7 @@ function dataDir(): string {
 
 const store = new StateStore(path.resolve(dataDir()));
 const launchSpec = detectClaudeBinary();
-const server = new McpServer({ name: "claude-code-subagent", version: "1.1.0" });
+const server = new McpServer({ name: "claude-code-subagent", version: "1.1.1" });
 const runningTasks = new Map<string, { pending: Promise<TaskRecord>; control: RunningTaskControl }>();
 
 function panelState() {
@@ -282,10 +282,12 @@ registerAppTool(server, "claude_panel_delete_endpoint", {
 }));
 
 registerAppTool(server, "claude_panel_clear_tasks", {
-  description: "清空已结束的任务和对应输出。", inputSchema: {}, _meta: appMeta,
-}, guardTool(() => {
-  store.clearFinishedTasks();
-  return reply("已清除结束的任务", { ...panelState() });
+  description: "默认仅清理 completed/failed 任务及输出（保留 running 与 lost）；传入 scope='lost' 时单独清理失联记录。",
+  inputSchema: { scope: z.enum(["finished", "lost"]).optional().default("finished") },
+  _meta: appMeta,
+}, guardTool(({ scope }) => {
+  store.clearFinishedTasks(scope);
+  return reply(scope === "lost" ? "已清除失联任务记录" : "已清除已完成/失败任务", { ...panelState() });
 }));
 
 await server.connect(new StdioServerTransport());

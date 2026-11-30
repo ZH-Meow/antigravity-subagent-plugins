@@ -28,7 +28,7 @@ const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "max", label: "max" },
 ];
 
-const app = new App({ name: "GPT 子代理模型面板", version: "1.3.0" }, {});
+const app = new App({ name: "GPT 子代理模型面板", version: "1.3.1" }, {});
 
 let state: PanelState | null = null;
 let filterText = "";
@@ -200,7 +200,9 @@ function renderTasksSectionOnly(): void {
     countEl.textContent = String(state.tasks.length);
   }
   const clearButton = document.getElementById("btn-clear-tasks");
-  if (clearButton) clearButton.hidden = !state.tasks.some((task) => task.status !== "running");
+  if (clearButton) clearButton.hidden = !state.tasks.some((task) => task.status === "completed" || task.status === "failed");
+  const clearLostButton = document.getElementById("btn-clear-lost-tasks");
+  if (clearLostButton) clearLostButton.hidden = !state.tasks.some((task) => task.status === "lost");
   if (!container) return;
   const scrollTop = container.scrollTop;
   const active = document.activeElement;
@@ -448,16 +450,16 @@ async function deleteEditingEndpoint(): Promise<void> {
   }
 }
 
-async function clearTasks(): Promise<void> {
+async function clearTasks(scope: "finished" | "lost" = "finished"): Promise<void> {
   if (!beginMutation()) return;
   try {
     const { next } = await callPanelTool({
       name: "panel_clear_tasks",
-      arguments: {},
+      arguments: { scope },
     });
     state = next;
-    expandedTaskIds.clear();
-    setBanner("已清理历史记录", "success");
+    if (scope === "finished") expandedTaskIds.clear();
+    setBanner(scope === "lost" ? "已清理失联任务记录" : "已清理已完成/失败记录（保留运行中与失联记录）", "success");
   } catch (err) {
     setBanner(
       `清理失败: ${err instanceof Error ? err.message : String(err)}`,
@@ -917,7 +919,8 @@ function render(): void {
             <span id="task-count-chip" class="count-chip">${tasks.length}</span>
           </h2>
           <div class="task-header-right">
-            <button type="button" id="btn-clear-tasks" class="link-btn" ${tasks.some((task) => task.status !== "running") ? "" : "hidden"}>清空历史</button>
+            <button type="button" id="btn-clear-tasks" class="link-btn" ${tasks.some((task) => task.status === "completed" || task.status === "failed") ? "" : "hidden"}>清空已结束</button>
+            <button type="button" id="btn-clear-lost-tasks" class="link-btn" ${tasks.some((task) => task.status === "lost") ? "" : "hidden"}>清理失联</button>
             <span class="sync-hint">每 3 秒自动同步</span>
           </div>
         </div>
@@ -1004,7 +1007,11 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-clear-tasks")?.addEventListener("click", () => {
-    void clearTasks();
+    void clearTasks("finished");
+  });
+
+  document.getElementById("btn-clear-lost-tasks")?.addEventListener("click", () => {
+    void clearTasks("lost");
   });
 
   const providerSelect = document.getElementById(

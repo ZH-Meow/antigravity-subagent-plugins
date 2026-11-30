@@ -171,7 +171,7 @@ function startTask(options: RunCodexOptions, waitSec: number): Promise<CallToolR
 
 const server = new McpServer({
   name: "gpt-codex-subagent",
-  version: "1.3.0",
+  version: "1.3.1",
 });
 
 // 1. Register MCP App UI HTML resource
@@ -740,17 +740,19 @@ registerAppTool(
   server,
   "panel_clear_tasks",
   {
-    title: "清理已完成任务记录",
-    description: "App-only: 清理历史已完成/失败的任务记录。",
-    inputSchema: {},
+    title: "清理历史任务记录",
+    description: "App-only: 默认仅清理 completed/failed 记录（保留 running 与 lost）；传入 scope='lost' 时单独清理失联记录。",
+    inputSchema: {
+      scope: z.enum(["finished", "lost"]).optional().default("finished"),
+    },
     _meta: {
       ui: {
         visibility: ["app"],
       },
     },
   },
-  guardTool(async () => {
-    store.clearFinishedTasks();
+  guardTool(async (args) => {
+    store.clearFinishedTasks(args.scope);
     const state = store.buildPanelState(
       launchSpec.available,
       launchSpec.displayHint,

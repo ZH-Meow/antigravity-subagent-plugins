@@ -25,3 +25,8 @@ npm install
 npm run typecheck
 npm run build
 ```
+
+## 升级提示（v1.3.1）
+
+- 本版本在 `tasks.json` 中新增了独立的 `lost`（已失去跟踪）状态，并将普通清理限定为仅清除 `completed` / `failed` 记录（保留 `running` 与 `lost`，失联记录可核对后单独清理）。
+- **升级后请重载所有已打开的 Antigravity 窗口**，避免旧版本实例与新版本实例共用同一数据目录导致旧实例无法解析新状态格式。

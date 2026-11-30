@@ -2,6 +2,13 @@
 
 本仓库完整记录 `gpt-codex-subagent` 与 `claude-code-subagent` 历经多轮实战评测与红队边界测试后的迭代加固历史。
 
+## Round 3 — 持久化 `lost` 失联状态、私有临时目录清理与跨窗口等待（`gpt-codex-subagent v1.3.1` / `claude-code-subagent v1.1.1`）
+
+- **持久化 `lost` 失联状态**：MCP 进程异常退出导致失去子进程跟踪时，持久化保存 `status: "lost"`，`status` / `wait` / `cancel` 均明确返回失联状态并提示“后台子进程是否停止仍未知”，不再误报为 `already_finished`。
+- **Claude 临时 `--settings` 安全收口**：临时文件移至私有 `${dataDir}/tmp/`（`0600` 权限），收到子进程首行输出或退出即刻删除，并在服务启动时清扫已退出 PID 的残留文件；同步修正面板文案。
+- **跨窗口等待一致性**：修复 Claude 跨窗口调用 `claude_wait(wait_sec > 0)` 报错的问题，统一为共享磁盘状态轮询；同步更新 README 与 `rules/AGENTS.md` 中的 `wait_sec: 0–150` 规范。
+- **保护失联记录不被误删**：普通历史清理（`scope: "finished"`）仅删 `completed` / `failed`，保留 `running` 与 `lost`，面板新增独立的失联记录清理按钮；自动淘汰与面板展示配额均跳过 `running` 与 `lost`。
+
 ## Round 2 — 凭证隔离、多窗口安全与零依赖打包（`gpt-codex-subagent v1.3.0` / `claude-code-subagent v1.1.0`）
 
 - **Codex 凭证隔离修复**：修复面板拉取模型时默认 `openai` 报错“未知接口 ID”的问题；对 `~/.codex/config.toml` 继承的第三方提供商严格按其自身的 `env_key` / `bearer_token_env_var` / `experimental_bearer_token` 取钥匙，不再误发本机通用 `OPENAI_API_KEY`。

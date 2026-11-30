@@ -3,7 +3,7 @@ import type {
   ClaudeEffortLevel, ClaudePermissionMode, CustomEndpointView, ModelCatalogItem, PanelState, SubagentTask,
 } from "../types.js";
 
-const app = new App({ name: "Claude Code 子代理面板", version: "1.1.0" }, {});
+const app = new App({ name: "Claude Code 子代理面板", version: "1.1.1" }, {});
 type ToolArgs = Parameters<typeof app.callServerTool>[0]["arguments"];
 type ConfigUpdate = Partial<Pick<PanelState["override"], "model" | "provider" | "effort" | "permissionMode">> & {
   addCustomModel?: string;
@@ -225,8 +225,10 @@ function renderTasks(): void {
   const section = element("tasks");
   const open = new Set(Array.from(section.querySelectorAll<HTMLDetailsElement>("details[open]"), (detail) => detail.dataset.task));
   section.hidden = false;
+  const hasFinished = state.tasks.some((task) => task.status === "completed" || task.status === "failed");
+  const hasLost = state.tasks.some((task) => task.status === "lost");
   section.innerHTML = `<div class="heading"><h2>子代理任务 ${badge(String(state.tasks.length))}</h2>
-    ${action("清理已结束", "clear", "", { disabled: !state.tasks.some((task) => task.status !== "running") })}</div>
+    <div class="row">${action("清理已结束", "clear", "finished", { disabled: !hasFinished })}${hasLost ? action("清理失联记录", "clear", "lost", { className: "danger" }) : ""}</div></div>
     <div class="task-list">${state.tasks.map((task) => renderTask(task, open.has(task.taskId))).join("") || '<p class="hint empty">暂无任务。</p>'}</div>`;
 }
 
@@ -424,7 +426,7 @@ root.addEventListener("click", (event) => {
   switch (button.dataset.action) {
     case "refresh": void mutate("claude_panel_get_state"); break;
     case "reset": void mutate("claude_panel_reset_config"); break;
-    case "clear": void mutate("claude_panel_clear_tasks"); break;
+    case "clear": void mutate("claude_panel_clear_tasks", { scope: value === "lost" ? "lost" : "finished" }); break;
     case "endpoints":
       endpointsOpen = !endpointsOpen;
       element("endpoint-panel").hidden = !endpointsOpen;
