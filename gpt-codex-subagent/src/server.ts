@@ -12,10 +12,10 @@ import {
   registerAppTool,
 } from "@modelcontextprotocol/ext-apps/server";
 import { StateStore } from "./state.js";
-import { detectCodexBinary, executeCodexTask, type RunCodexOptions, type RunningTaskControl } from "./codexRunner.js";
-import { fetchModelsFromEndpoint, normalizeBaseUrl } from "./modelFetcher.js";
+import { classifyCodexError, detectCodexBinary, executeCodexTask, type RunCodexOptions, type RunningTaskControl } from "./codexRunner.js";
+import { fetchModelsFromEndpoint, normalizeBaseUrl, probeEndpointHealth } from "./modelFetcher.js";
 import { scrubSecrets } from "./secrets.js";
-import type { CustomEndpointStored, SubagentTask } from "./types.js";
+import type { CustomEndpointStored, OutputDetailLevel, SubagentTask, WaitUntilMode } from "./types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://gpt-codex/panel.html";
@@ -51,7 +51,7 @@ function loadPanelHtml(): string {
     return fs.readFileSync(htmlPath, "utf8");
   }
   return `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>GPT 子代理面板</title></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>GPT 子代理工作台</title></head>
 <body style="background:#0d0f12;color:#e5e7eb;font-family:system-ui;padding:20px;">
   <h3>面板尚未构建</h3>
   <p>未找到 ${escapeHtml(htmlPath)}，请在插件目录运行 <code>npm run build</code>。</p>
@@ -71,7 +71,7 @@ function toolError(error: unknown, extraSecrets: string[] = []): CallToolResult 
   const message = scrubSecrets(error instanceof Error ? error.message : String(error), [
     ...extraSecrets, ...store.knownSecrets(),
   ]);
-  return { isError: true, content: [{ type: "text", text: message }], structuredContent: { error: message } };
+  return { isError: true, content: [{ type: "text", text: message }], structuredContent: { ...classifyCodexError(message, {}), error: message } };
 }
 
 function guardTool<Args>(handler: (args: Args) => CallToolResult | Promise<CallToolResult>) {
@@ -86,691 +86,443 @@ function guardTool<Args>(handler: (args: Args) => CallToolResult | Promise<CallT
   };
 }
 
-function runningResult(task: SubagentTask): CallToolResult {
-  const elapsedSec = Math.max(0, Math.round((Date.now() - Date.parse(task.startedAt)) / 100) / 10);
-  const recentActivity = runningTasks.get(task.taskId)?.control?.getRecentActivity() ?? [];
-  const nextStep = `请调用 codex_wait({ task_id: "${task.taskId}" }) 继续等待；如发现偏题或过度防御钻牛角尖，可立即调用 codex_cancel({ task_id: "${task.taskId}" }) 叫停并用 codex_resume 纠偏。`;
-  const activityText = recentActivity.length > 0
-    ? `\n最近动态:\n${recentActivity.map((line) => `- ${line}`).join("\n")}`
-    : "";
-  return {
-    isError: false,
-    content: [{ type: "text", text: `GPT 子代理任务仍在运行（${elapsedSec}s）。${nextStep}${activityText}` }],
-    structuredContent: {
-      ok: true, status: "running", taskId: task.taskId,
-      codexSessionId: task.codexSessionId ?? null, elapsedSec, recentActivity, nextStep,
-    },
-  };
+const server = new McpServer({ name: "gpt-codex-subagent", version: "2.0.0" });
+
+function reply(text: string, data: object, isError = false): CallToolResult {
+  return { content: [{ type: "text", text }], structuredContent: { ...data }, isError };
 }
 
-function finishedResult(task: SubagentTask): CallToolResult {
+function buildLiveOverlay(): Map<string, Partial<SubagentTask>> {
+  const overlay = new Map<string, Partial<SubagentTask>>();
+  for (const [id, entry] of runningTasks) {
+    if (entry.control) overlay.set(id, entry.control.getLiveSnapshot());
+  }
+  return overlay;
+}
+
+function panelState() {
+  return store.buildPanelState(launchSpec.available, launchSpec.displayHint, buildLiveOverlay());
+}
+
+function taskDetail(id: string, since = 0) {
+  const live = buildLiveOverlay().get(id);
+  const payload = store.getTaskDetail(id, live, runningTasks.has(id), !!live);
+  payload.events = payload.events.filter(event => event.seq > since);
+  return payload;
+}
+
+function active(task: SubagentTask) {
+  return task.status === "running" || task.status === "cancelling";
+}
+
+function current(id: string): SubagentTask {
+  const stored = store.findTaskById(id);
+  if (!stored) throw new Error(`找不到任务：${id}`);
+  return { ...stored, ...runningTasks.get(id)?.control?.getLiveSnapshot() };
+}
+
+function eventsAfter(task: SubagentTask, since: number) {
+  const events = new Map(store.readTaskEvents(task.taskId, since, Infinity).map(event => [event.seq, event]));
+  for (const event of task.recentEvents ?? []) if (event.seq > since) events.set(event.seq, event);
+  return [...events.values()].sort((first, second) => first.seq - second.seq);
+}
+
+function overview(task: SubagentTask) {
+  return `[${task.status}] ${task.taskId} ${task.title ?? task.model} #${task.lastEventSeq ?? 0}` +
+    (task.currentCommand ? ` | ${task.currentCommand}` : "");
+}
+
+function finishedResult(task: SubagentTask, detail: OutputDetailLevel): CallToolResult {
   const secrets = store.knownSecrets();
   task = store.sanitizeTask(task, secrets);
-  const output = scrubSecrets(store.readTaskOutput(task.taskId) ?? task.summary ?? "", secrets);
-  const error = task.error ? scrubSecrets(task.error, secrets) : null;
-  const ok = task.status === "completed";
-  const trackingLost = task.status === "lost";
-  const header = [
-    trackingLost ? "[GPT 子代理任务 已失去跟踪（后台是否停止仍未知）]"
-      : `[GPT 子代理${task.isResume ? "续接" : ""}任务 ${ok ? "已完成" : "失败"}]`,
-    `任务ID: ${task.taskId}`,
-    `Codex会话ID: ${task.codexSessionId || "(未返回)"}`,
-    `模型: ${task.model} | 提供商: ${task.provider} | 推理强度: ${task.reasoningEffort} | 耗时: ${task.durationSec ?? 0}s`,
-    `工作目录: ${task.workdir}`,
-  ].join("\n");
-  const body = ok ? output || "(Codex 已完成执行，未输出额外文本)"
-    : `错误: ${error || "未知错误"}${output ? `\n\n${output}` : ""}`;
-  return {
-    isError: !ok,
-    content: [{ type: "text", text: `${header}\n\n${body}` }],
-    structuredContent: { ...task, ok, ...(trackingLost ? { trackingLost } : {}), codexSessionId: task.codexSessionId ?? null, output, error },
+  const { taskId, status, codexSessionId, model, provider, reasoningEffort, durationSec, workdir, handoff, scopeCheck } = task;
+  const ok = status === "completed";
+  const summary = (handoff?.summary || task.summary || task.error || "").slice(0, 800);
+  const changedFiles = [...new Set([...(handoff?.changedFiles ?? []), ...(scopeCheck?.observedFiles ?? task.observedFiles ?? [])])];
+  const warnings = [...(scopeCheck?.outOfScopeFiles ?? []), ...(scopeCheck?.forbiddenTouched ?? []), ...(scopeCheck?.discrepancies ?? [])];
+  const raw = detail === "compact" ? "" : scrubSecrets(store.readTaskOutput(taskId) ?? task.summary ?? "", secrets);
+  const truncated = detail === "normal" && raw.length > 12000;
+  const output = truncated ? raw.slice(0, 12000) : raw;
+  const fallback = classifyCodexError(task.error ?? status, { cancelled: status === "cancelled", timedOut: status === "timed_out" });
+  const failure = ok ? {} : {
+    error: task.error ?? status, errorCode: task.errorCode ?? (status === "lost" ? "TRACKING_LOST" : fallback.errorCode),
+    retryable: task.retryable ?? fallback.retryable, resumable: task.resumable ?? (!!codexSessionId && fallback.resumable),
+    suggestedAction: task.suggestedAction ?? (status === "lost" ? "确认后台进程已停止再接管" : fallback.suggestedAction),
+    trackingLost: status === "lost",
   };
+  const text = [overview(task), `会话 ${codexSessionId ?? "-"} | ${model} | ${provider} | ${reasoningEffort} | ${durationSec ?? 0}s | ${workdir}`,
+    status === "lost" && "已失去跟踪，后台是否停止仍未知", failure.error, summary !== output && summary,
+    changedFiles.length && `改动：${changedFiles.join("、")}`, warnings.length && `范围告警：${warnings.join("、")}`,
+    output, truncated && `已截断，请用 codex_result({ task_id: "${taskId}", detail: "full" }) 查看全文。`,
+  ].filter(Boolean).join("\n");
+  return reply(text, {
+    ...(detail === "compact" ? { taskId, status, title: task.title, groupId: task.groupId, model, provider, reasoningEffort,
+      workdir, durationSec, summary, outcome: handoff?.outcome, reviewStatus: task.reviewStatus } : { ...task, recentEvents: undefined, output, truncated }),
+    ok, codexSessionId: codexSessionId ?? null, changedFiles, warnings, ...failure,
+  }, !ok);
 }
 
-async function waitForTask(taskId: string, waitSec: number): Promise<CallToolResult> {
+async function waitForTask(ids: string[], waitSec: number, detail: OutputDetailLevel, until: WaitUntilMode = "any", since = 0, batch = false) {
   const deadline = performance.now() + waitSec * 1000;
-  const entry = runningTasks.get(taskId);
-  if (entry && waitSec > 0) {
+  for (;;) {
+    const rows = ids.map(id => {
+      const task = current(id);
+      return { task, events: eventsAfter(task, since) };
+    });
+    const live = rows.filter(row => active(row.task));
+    const ready = !live.length || (until === "any" && live.length < ids.length) ||
+      (until === "attention" && rows.some(({ task, events }) => ["failed", "timed_out", "lost"].includes(task.status) || events.some(event => event.kind === "error"))) ||
+      (until === "change" && rows.some(({ task, events }) => !active(task) || events.length || (task.lastEventSeq ?? 0) > since));
+    const remaining = deadline - performance.now();
+    if (ready || remaining <= 0) {
+      const results = rows.map(({ task, events }) => {
+        const recent = detail === "full" ? events : events.slice(detail === "compact" ? -2 : -8);
+        const recentActivity = recent.map(event => `#${event.seq} ${event.summary}`);
+        const result = active(task) ? reply(overview(task), {
+          ok: true, taskId: task.taskId, status: task.status, codexSessionId: task.codexSessionId ?? null,
+          elapsedSec: Math.round((Date.now() - Date.parse(task.startedAt)) / 1000), currentCommand: task.currentCommand,
+          timeoutAt: task.timeoutAt, nextStep: `codex_wait({ task_id: "${task.taskId}" })`,
+        }) : finishedResult(task, batch && detail === "normal" ? "compact" : detail);
+        const header = result.content[0];
+        return reply([header.type === "text" ? header.text : "", ...recentActivity].join("\n"), {
+          ...result.structuredContent, recentActivity, lastEventSeq: task.lastEventSeq ?? 0,
+        }, result.isError);
+      });
+      if (!batch) return results[0];
+      return reply(results.flatMap(result => result.content.map(block => block.type === "text" ? block.text : "")).join("\n\n"),
+        { until, runningCount: live.length, tasks: results.map(result => result.structuredContent) });
+    }
+    const interval = Math.min(remaining, 500);
+    await Promise.race(live.map(({ task }) => {
+      const control = runningTasks.get(task.taskId)?.control;
+      return control ? control.waitForNextEvent(Math.max(since, task.lastEventSeq ?? 0), interval) : delay(interval);
+    }));
+  }
+}
+
+const reviewTargets = new Map<string, RunCodexOptions["reviewTarget"]>();
+async function launch(options: RunCodexOptions) {
+  let id: string | undefined;
+  let control: RunningTaskControl | undefined;
+  const pending = executeCodexTask(store, launchSpec, {
+    ...options, onTaskStarted(task, handle) { id = task.taskId; control = handle; },
+  }).then(result => result.task);
+  if (!id) return (await pending).taskId;
+  const taskId = id;
+  runningTasks.set(taskId, { pending, control });
+  if (options.reviewTarget) reviewTargets.set(taskId, options.reviewTarget);
+  const forget = () => runningTasks.delete(taskId);
+  void pending.then(forget, forget);
+  return taskId;
+}
+
+async function startTask(options: RunCodexOptions, waitSec: number, detail: OutputDetailLevel) {
+  const existing = options.requestId && store.findTaskByRequestId(options.requestId);
+  if (existing) return active(existing) ? waitForTask([existing.taskId], waitSec, detail) : finishedResult(existing, detail);
+  const conflicts = options.ownedFiles?.length ? store.detectScopeConflicts([
+    { ...options, taskId: "new", status: "running", workdir: options.workdir ?? store.findTaskByAnyId(options.resumeSessionId ?? "")?.workdir ?? "",
+      model: "", provider: "", reasoningEffort: "", isResume: false, promptPreview: "", startedAt: "" },
+    ...store.readTasks().filter(active),
+  ]).filter(conflict => conflict.taskIds.includes("new")) : [];
+  const result = await waitForTask([await launch(options)], waitSec, detail);
+  if (conflicts.length) result.content.push({ type: "text", text: `⚠ 范围冲突：${conflicts.map(item => `${item.taskIds[1]} ${item.fileOrPattern}`).join("、")}` });
+  return result;
+}
+
+async function cancelTask(id: string, reason: string | undefined, by: "user" | "agent") {
+  let task = current(id);
+  const entry = runningTasks.get(id);
+  let cancelState = task.status === "lost" ? "lost" : active(task) ? "other_instance" : "already_finished";
+  if (active(task) && entry?.control) {
+    const sent = entry.control.cancel(reason, by);
     const timer = new AbortController();
     try {
-      const finished = await Promise.race([
-        entry.pending, delay(waitSec * 1000, undefined, { signal: timer.signal }),
-      ]);
-      if (finished) return finishedResult(finished);
-    } finally {
-      timer.abort();
-    }
+      task = await Promise.race([entry.pending, delay(5000, undefined, { signal: timer.signal })]) ?? current(id);
+    } finally { timer.abort(); }
+    cancelState = task.status === "cancelled" ? "cancelled" : task.status === "lost" ? "lost" : !active(task) ? "already_finished" : sent ? "cancelling" : "cancel_failed";
   }
-  for (;;) {
-    const task = store.findTaskById(taskId);
-    if (!task) throw new Error(`找不到任务：${taskId}`);
-    if (task.status !== "running") return finishedResult(task);
-    const timeLeft = deadline - performance.now();
-    if (waitSec === 0 || timeLeft <= 0) return runningResult(task);
-    await delay(Math.min(timeLeft, 500));
-  }
+  return { taskId: id, status: task.status, cancelled: cancelState === "cancelled", cancelState, codexSessionId: task.codexSessionId ?? null };
 }
 
-function startTask(options: RunCodexOptions, waitSec: number): Promise<CallToolResult> {
-  let startedTaskId: string | undefined;
-  let startedControl: RunningTaskControl | undefined;
-  const pending = executeCodexTask(store, launchSpec, {
-    ...options,
-    onTaskStarted: (task: SubagentTask, control?: RunningTaskControl) => {
-      startedTaskId = task.taskId;
-      startedControl = control;
-    },
-  }).then(({ task }) => task);
-  const taskId = startedTaskId;
-  if (!taskId) return pending.then(finishedResult);
-  runningTasks.set(taskId, { pending, control: startedControl });
-  const forget = () => { runningTasks.delete(taskId); };
-  void pending.then(forget, forget);
-  return waitForTask(taskId, waitSec);
+const title = "GPT 子代理工作台";
+registerAppResource(server, title, APP_URI, { mimeType: RESOURCE_MIME_TYPE, _meta: { ui: { prefersBorder: false } } }, async () => ({
+  contents: [{ uri: APP_URI, mimeType: RESOURCE_MIME_TYPE, text: loadPanelHtml(), _meta: { ui: { prefersBorder: false } } }],
+}));
+registerAppTool(server, "open_gpt_panel", {
+  title, description: "打开 GPT 子代理工作台，配置模型、接口与任务。", inputSchema: {},
+  _meta: { ui: { resourceUri: APP_URI }, "com.google.antigravity/ui": { entrypoints: [
+    { type: "aux_pane", title }, { type: "global", title },
+  ] } },
+}, guardTool(() => {
+  const state = panelState();
+  const { effective, stats } = state;
+  return reply([`生效模型：${effective.model}`, `提供商：${effective.providerDisplayName}`, `强度：${effective.reasoningEffort}`,
+    `运行中：${stats.runningCount}`, `待验收：${stats.pendingReviewCount}`, `异常：${stats.attentionCount}`].join("\n"), state);
+}));
+
+const id = z.string().trim().min(1);
+const optionalText = z.string().optional();
+const flag = z.boolean().optional();
+const paths = z.array(id).optional();
+const effort = z.enum(["inherit", "low", "medium", "high", "xhigh", "ultra", "max"]).optional();
+const sandbox = z.enum(["read-only", "workspace-write"]).optional();
+const level = z.enum(["compact", "normal", "full"]);
+const reviewStatus = z.enum(["unreviewed", "pending", "approved", "rejected"]);
+const since = z.number().int().nonnegative().optional();
+const extra = z.number().int().min(1).max(1800);
+const filters = { task_id: id.optional(), task_ids: z.array(id).min(1).optional() };
+const common = {
+  title: optionalText, model: optionalText, provider: optionalText, reasoning_effort: effort,
+  worktree: flag, ephemeral: flag, use_output_schema: flag, timeout_sec: z.number().int().min(30).max(3600).optional(),
+  wait_sec: waitSecSchema, detail: level.default("normal"),
+};
+const scope = { group_id: optionalText, sandbox, owned_files: paths, forbidden_files: paths };
+const continuation = { ...common, session_id: id, prompt: z.string().min(1), workdir: id.optional(), images: paths };
+
+function dispatch(args: z.infer<z.ZodObject<typeof common>> & { prompt?: string; workdir?: string; images?: string[] }, options: Partial<RunCodexOptions>) {
+  return startTask({ prompt: args.prompt ?? "", title: args.title, workdir: args.workdir, model: args.model, provider: args.provider,
+    reasoningEffort: args.reasoning_effort, images: args.images, worktree: args.worktree, ephemeral: args.ephemeral,
+    useOutputSchema: args.use_output_schema, timeoutSec: args.timeout_sec, ...options }, args.wait_sec, args.detail);
 }
 
-const server = new McpServer({
-  name: "gpt-codex-subagent",
-  version: "1.3.5",
+server.registerTool("codex_run", {
+  description: "启动新任务。workdir 填项目绝对路径，request_id 防止重复派单，wait_sec 为 0 时立即返回。",
+  inputSchema: { ...common, ...scope, prompt: z.string().min(1), workdir: id, skip_git_repo_check: z.boolean().default(true),
+    mode: z.enum(["implement", "review", "research", "free"]).optional(), preset: id.optional(), profile: optionalText,
+    images: paths, add_dirs: paths, acceptance_criteria: paths, validation: z.enum(["none", "targeted", "specified"]).optional(),
+    validation_command: optionalText, request_id: id.optional() },
+}, guardTool(args => dispatch(args, {
+  taskKind: "run", groupId: args.group_id, sandbox: args.sandbox, skipGitRepoCheck: args.skip_git_repo_check,
+  mode: args.mode, presetId: args.preset ?? store.readOverride().activePresetId ?? undefined, profile: args.profile,
+  addDirs: args.add_dirs, ownedFiles: args.owned_files, forbiddenFiles: args.forbidden_files,
+  acceptanceCriteria: args.acceptance_criteria, validation: args.validation, validationCommand: args.validation_command, requestId: args.request_id,
+})));
+
+server.registerTool("codex_resume", {
+  description: "按任务 ID 或 Codex UUID 续接。仅在确认失联进程停止后使用 allow_takeover。",
+  inputSchema: { ...continuation, allow_takeover: z.boolean().default(false) },
+}, guardTool(args => dispatch(args, { taskKind: "resume", resumeSessionId: args.session_id, allowTakeover: args.allow_takeover })));
+
+server.registerTool("codex_fork", {
+  description: "从已有任务或 Codex 会话分叉，独立探索另一方案。", inputSchema: { ...continuation, ...scope },
+}, guardTool(args => dispatch(args, { taskKind: "fork", resumeSessionId: args.session_id, groupId: args.group_id,
+  sandbox: args.sandbox, ownedFiles: args.owned_files, forbiddenFiles: args.forbidden_files })));
+
+server.registerTool("codex_review", {
+  description: "只读审查未提交改动、基准分支、指定提交或自定义目标。",
+  inputSchema: { ...common, workdir: id, target: z.enum(["uncommitted", "base", "commit", "custom"]).default("uncommitted"),
+    base_branch: optionalText, commit_sha: optionalText, prompt: optionalText, group_id: optionalText },
+}, guardTool(args => dispatch(args, { taskKind: "review", sandbox: "read-only", groupId: args.group_id,
+  reviewTarget: { kind: args.target, baseBranch: args.base_branch, commitSha: args.commit_sha, title: args.title } })));
+
+server.registerTool("codex_wait", {
+  description: "等待 task_id 或 task_ids。any 任一结束，all 全部结束，attention 异常，change 新事件或结束。",
+  inputSchema: { ...filters, wait_sec: waitSecSchema, until: z.enum(["any", "all", "attention", "change"]).default("any"),
+    since_seq: since, extend_timeout_sec: extra.optional(), detail: level.default("normal") },
+}, guardTool(async args => {
+  const ids = [...new Set([...(args.task_ids ?? []), ...(args.task_id ? [args.task_id] : [])])];
+  if (!ids.length) throw new Error("至少传入 task_id 或 task_ids");
+  const tasks = ids.map(current);
+  const missed: string[] = [];
+  if (args.extend_timeout_sec) for (const task of tasks) {
+    if (active(task) && !runningTasks.get(task.taskId)?.control?.extendTimeout(args.extend_timeout_sec).ok) missed.push(task.taskId);
+  }
+  const result = await waitForTask(ids, args.wait_sec, args.detail, args.until, args.since_seq, !!args.task_ids);
+  if (missed.length) result.content.push({ type: "text", text: `未能续期：${missed.join("、")}` });
+  return result;
+}));
+
+server.registerTool("codex_cancel", {
+  description: "叫停任务并保留会话 ID。lost 表示无法确认后台已停止。", inputSchema: { task_id: id, reason: optionalText },
+}, guardTool(async args => {
+  const result = await cancelTask(args.task_id, args.reason, "agent");
+  const ok = ["cancelled", "cancelling", "already_finished"].includes(result.cancelState);
+  const message = `${result.taskId} ${result.cancelState} | 会话 ${result.codexSessionId ?? "-"}`;
+  if (ok) return reply(message, { ...result, ok });
+  const error = toolError(message);
+  return { ...error, structuredContent: { ...error.structuredContent, ...result, ok } };
+}));
+
+server.registerTool("codex_status", {
+  description: "筛选任务，查看实时命令、增量动态及文件范围冲突。",
+  inputSchema: { ...filters, group_id: optionalText, workdir: optionalText, status: optionalText,
+    detail: level.default("normal"), since_seq: since, limit: z.number().int().min(1).max(50).default(10) },
+}, guardTool(args => {
+  const { tasks, effective, codexAvailable } = panelState();
+  const ids = new Set(args.task_ids);
+  if (args.task_id) ids.add(args.task_id);
+  const selected = tasks.filter(task => (!ids.size || ids.has(task.taskId)) && (!args.group_id || task.groupId === args.group_id) &&
+    (!args.workdir || task.workdir === args.workdir) && (!args.status || task.status === args.status)).slice(0, args.limit);
+  const conflicts = store.detectScopeConflicts(tasks.filter(active));
+  const lines = [`${effective.model} | ${effective.providerDisplayName} | ${effective.reasoningEffort} | CLI ${codexAvailable ? "可用" : "不可用"}`];
+  const recentTasks = selected.map(task => {
+    const events = eventsAfter(task, args.since_seq ?? 0).slice(args.detail === "full" ? 0 : args.detail === "compact" ? -1 : -5);
+    lines.push(overview(task), ...events.map(event => `  #${event.seq} ${event.summary}`));
+    return args.detail === "compact" ? { taskId: task.taskId, status: task.status, currentCommand: task.currentCommand,
+      lastEventSeq: task.lastEventSeq, recentEvents: events } : { ...task, recentEvents: events };
+  });
+  for (const conflict of conflicts) lines.push(`⚠ ${conflict.message} ${conflict.taskIds.join(" / ")}`);
+  return reply(lines.join("\n"), { effective, codexAvailable, recentTasks, conflicts });
+}));
+
+server.registerTool("codex_result", {
+  description: "读取脱敏结果、交付单、改动核验及可选事件，按需标记验收状态。",
+  inputSchema: { task_id: id, detail: level.default("full"), include_events: z.boolean().default(false), since_seq: since,
+    review_status: reviewStatus.optional(), review_note: optionalText },
+}, guardTool(args => {
+  if (args.review_status || args.review_note !== undefined) store.setReviewStatus(args.task_id,
+    args.review_status ?? current(args.task_id).reviewStatus ?? "unreviewed", args.review_note);
+  const { task, events, handoff, scopeCheck } = taskDetail(args.task_id, args.since_seq);
+  const result = active(task) ? reply(overview(task), { taskId: task.taskId, status: task.status, reviewStatus: task.reviewStatus }) :
+    finishedResult({ ...task, handoff: handoff ?? undefined, scopeCheck: scopeCheck ?? undefined }, args.detail);
+  return { ...result, structuredContent: { ...result.structuredContent,
+    ...(args.detail === "compact" ? {} : { handoff, scopeCheck }), ...(args.include_events ? { events } : {}) } };
+}));
+
+function panelTool<Shape extends z.ZodRawShape>(name: string, inputSchema: Shape,
+  handler: (args: z.infer<z.ZodObject<Shape>>) => object | Promise<object>) {
+  registerAppTool(server, name, { inputSchema: inputSchema as z.ZodRawShape, _meta: { ui: { visibility: ["app"] } } },
+    guardTool(async (args: unknown) => reply("ok", await handler(z.object(inputSchema).parse(args)))));
+}
+
+panelTool("panel_get_state", {}, panelState);
+panelTool("panel_update_config", {
+  model: z.string().nullish(), provider: z.string().nullish(), reasoningEffort: z.string().nullish(),
+  addCustomModel: optionalText, activePresetId: z.string().nullish(),
+}, args => {
+  store.updateOverride(args);
+  return panelState();
+});
+panelTool("panel_reset_config", {}, () => {
+  store.resetOverride();
+  return panelState();
+});
+panelTool("panel_apply_preset", { presetId: id }, args => {
+  store.applyPreset(args.presetId);
+  return panelState();
 });
 
-// 1. Register MCP App UI HTML resource
-registerAppResource(
-  server,
-  "GPT 子代理模型面板",
-  APP_URI,
-  {
-    description: "GPT/Codex 子代理模型配置、自定义接口密钥与任务监控交互面板",
-    mimeType: RESOURCE_MIME_TYPE,
-    _meta: {
-      ui: {
-        prefersBorder: false,
-      },
-    },
-  },
-  async () => ({
-    contents: [
-      {
-        uri: APP_URI,
-        mimeType: RESOURCE_MIME_TYPE,
-        text: loadPanelHtml(),
-        _meta: {
-          ui: {
-            prefersBorder: false,
-          },
-        },
-      },
-    ],
-  }),
-);
-
-// 2. Entrypoint tool for side pane ("+" menu) and sidebar (global)
-registerAppTool(
-  server,
-  "open_gpt_panel",
-  {
-    title: "GPT 子代理模型面板",
-    description:
-      "打开 GPT 子代理（本地 Codex CLI）的可视化配置与任务监控面板，可配置 ChatGPT/OpenAI 兼容接口 URL 与 API Key、拉取远程模型列表、切换推理强度，并查看历史子代理会话。",
-    inputSchema: {},
-    _meta: {
-      ui: {
-        resourceUri: APP_URI,
-      },
-      "com.google.antigravity/ui": {
-        entrypoints: [
-          { type: "aux_pane", title: "GPT 子代理" },
-          { type: "global", title: "GPT 子代理" },
-        ],
-      },
-    },
-  },
-  guardTool(async () => {
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    return {
-      content: [
-        {
-          type: "text",
-          text: [
-            `GPT 子代理面板已就绪：`,
-            `- 当前生效模型: ${state.effective.model} (${state.effective.isOverridden ? "面板覆盖" : "Codex 默认"})`,
-            `- 接口提供商: ${state.effective.providerDisplayName} (${state.effective.wireApi})`,
-            `- 推理强度: ${state.effective.reasoningEffort}`,
-            `- 已配置自定义接口数: ${state.customEndpoints.length}`,
-            `- 历史子代理任务数: ${state.tasks.length}`,
-          ].join("\n"),
-        },
-      ],
-      structuredContent: state as unknown as Record<string, unknown>,
-    };
-  }),
-);
-
-// 3. Model-facing coding subagent tools
-server.registerTool(
-  "codex_run",
-  {
-    title: "调用 GPT 子代理编写/编辑代码",
-    description:
-      "调用本地 Codex CLI 启动一个新的 GPT 编程子代理会话来执行代码编写、修改或重构任务。会自动应用面板中配置的模型、自定义接口 URL/API Key、API 提供商与推理强度（也可按次覆盖）。返回会话 ID 供后续 codex_resume 续接。",
-    inputSchema: {
-      prompt: z
-        .string()
-        .min(1)
-        .describe(
-          "发给 GPT/Codex 子代理的清晰编程指令，包含目标文件、实现要求与约束边界。",
-        ),
-      workdir: z
-        .string()
-        .trim()
-        .min(1)
-        .describe("项目根目录的绝对路径（Codex 将在此目录下读写代码）。"),
-      model: z
-        .string()
-        .optional()
-        .describe('可选：指定模型名，或传 "inherit" 沿用 CLI 默认模型。省略时使用面板设置或 CLI 默认。'),
-      provider: z
-        .string()
-        .optional()
-        .describe('可选：指定 API 提供商 ID，或传 "inherit" 沿用 CLI 默认提供商。省略时使用面板设置或 CLI 默认。'),
-      reasoning_effort: z
-        .enum(["inherit", "low", "medium", "high", "xhigh", "ultra", "max"])
-        .optional()
-        .describe('可选：指定推理强度，或传 "inherit" 沿用 CLI 默认推理强度。省略时使用面板设置或 CLI 默认。'),
-      sandbox: z
-        .enum(["read-only", "workspace-write"])
-        .optional()
-        .default("workspace-write")
-        .describe("Codex 沙箱策略，默认 workspace-write。"),
-      skip_git_repo_check: z
-        .boolean()
-        .optional()
-        .default(true)
-        .describe("是否允许在非 Git 目录下运行，默认 true。"),
-      timeout_sec: z
-        .number()
-        .int()
-        .min(30)
-        .max(3600)
-        .optional()
-        .default(600)
-        .describe("超时时间（秒），默认 600 秒。"),
-      wait_sec: waitSecSchema,
-    },
-  },
-  guardTool((args) => startTask({
-    prompt: args.prompt,
-    workdir: args.workdir,
-    model: args.model,
-    provider: args.provider,
-    reasoningEffort: args.reasoning_effort,
-    sandbox: args.sandbox,
-    skipGitRepoCheck: args.skip_git_repo_check,
-    timeoutSec: args.timeout_sec,
-  }, args.wait_sec)),
-);
-
-server.registerTool(
-  "codex_resume",
-  {
-    title: "续接 GPT 子代理会话",
-    description:
-      "在已有的 GPT/Codex 子代理会话上继续下达后续修改指令（支持传入面板显示的 taskId 或 Codex 原始 UUID）。",
-    inputSchema: {
-      session_id: z
-        .string()
-        .trim()
-        .min(1)
-        .describe(
-          "要续接的会话 ID（可填任务ID 如 20261129_135501_a1b2c3 或 Codex UUID）。",
-        ),
-      prompt: z
-        .string()
-        .min(1)
-        .describe("发给该子代理会话的后续编程修改指令。"),
-      allow_takeover: z.boolean().optional().default(false)
-        .describe("当同会话存在未接管的 lost 失联任务时，默认拒绝续接；确认原后台进程已停止后传 true 显式接管。"),
-      workdir: z
-        .string()
-        .trim()
-        .min(1)
-        .optional()
-        .describe("可选：工作目录路径；留空则沿用原任务的工作目录。"),
-      model: z.string().optional().describe('可选：指定模型名，或传 "inherit" 沿用 CLI 默认模型。省略时沿用原任务已确认的设置。'),
-      provider: z.string().optional().describe('可选：指定 API 提供商 ID，或传 "inherit" 沿用 CLI 默认提供商。省略时沿用原任务已确认的设置。'),
-      reasoning_effort: z
-        .enum(["inherit", "low", "medium", "high", "xhigh", "ultra", "max"])
-        .optional()
-        .describe('可选：指定推理强度，或传 "inherit" 沿用 CLI 默认推理强度。省略时沿用原任务已确认的设置。'),
-      timeout_sec: z
-        .number()
-        .int()
-        .min(30)
-        .max(3600)
-        .optional()
-        .default(600)
-        .describe("超时时间（秒），默认 600 秒。"),
-      wait_sec: waitSecSchema,
-    },
-  },
-  guardTool((args) => startTask({
-    prompt: args.prompt,
-    workdir: args.workdir,
-    model: args.model,
-    provider: args.provider,
-    reasoningEffort: args.reasoning_effort,
-    timeoutSec: args.timeout_sec,
-    resumeSessionId: args.session_id,
-    allowTakeover: args.allow_takeover,
-  }, args.wait_sec)),
-);
-
-server.registerTool(
-  "codex_wait",
-  {
-    title: "等待 GPT 子代理任务",
-    description: "等待已启动的任务并读取完整结果。收到 status: running 时会附带最近动态，可继续等待或用 codex_cancel 叫停纠偏。",
-    inputSchema: {
-      task_id: z.string().trim().min(1).describe("codex_run 或 codex_resume 返回的任务 ID。"),
-      wait_sec: waitSecSchema,
-    },
-  },
-  guardTool((args) => waitForTask(args.task_id, args.wait_sec)),
-);
-
-server.registerTool(
-  "codex_cancel",
-  {
-    title: "中途叫停运行中的 GPT 子代理任务",
-    description: "立即终止正在运行的 Codex 子代理进程树并保留已生成的 codexSessionId，便于随后用 codex_resume 发出纠偏指令将其拉回正轨。",
-    inputSchema: {
-      task_id: z.string().trim().min(1).describe("要叫停的运行中任务 ID。"),
-      reason: z.string().trim().optional().describe("可选：叫停原因（例如：发现过度防御或偏题，需纠偏）。"),
-    },
-  },
-  guardTool(async (args) => {
-    const existing = store.findTaskById(args.task_id);
-    if (!existing) throw new Error(`找不到任务：${args.task_id}`);
-    const entry = runningTasks.get(args.task_id);
-    if (existing.status !== "running" || !entry?.control) {
-      const cancelState = existing.status === "lost" ? "lost"
-        : existing.status === "running" ? "other_instance"
-          : "already_finished";
-      const finished = cancelState === "already_finished";
-      return {
-        isError: !finished,
-        content: [{ type: "text", text: cancelState === "lost"
-          ? "已失去该任务的进程控制权，后台子进程是否已停止仍未知"
-          : cancelState === "other_instance"
-            ? "该任务正在由另一个活跃窗口运行，请在启动该任务的窗口中取消"
-            : `任务 ${args.task_id} 已结束，无需叫停。` }],
-        structuredContent: {
-          ok: finished,
-          cancelled: false,
-          cancelState,
-          status: existing.status,
-          taskId: existing.taskId,
-          codexSessionId: existing.codexSessionId ?? null,
-        },
-      };
+const endpoint = { endpointId: optionalText, baseUrl: optionalText, apiKey: optionalText };
+function resolveEndpoint(args: z.infer<z.ZodObject<typeof endpoint>>) {
+  const endpointId = args.endpointId?.trim();
+  let url = args.baseUrl?.trim() ? normalizeBaseUrl(args.baseUrl) : "";
+  if (args.baseUrl?.trim() && !url) throw new Error("请输入有效的 Base URL");
+  let key = args.apiKey?.trim() ?? "";
+  let saved: CustomEndpointStored | undefined;
+  if (endpointId) {
+    const custom = store.findCustomEndpoint(endpointId);
+    const provider = custom ? undefined : store.resolveCodexProviderAuth(endpointId);
+    if (!custom && !provider?.providerFound) throw new Error(provider?.error ?? `未知接口 ID：${endpointId}`);
+    const configured = normalizeBaseUrl(custom?.baseUrl || provider?.baseUrl || "");
+    url ||= configured;
+    if (url && url === configured) {
+      if (!key) {
+        if (provider?.error) throw new Error(provider.error);
+        key = custom ? store.resolveCustomEndpointKey(custom) : provider?.apiKey ?? "";
+        saved = custom;
+      } else if (custom && !custom.apiKeyEnv && key === custom.apiKey.trim()) saved = custom;
     }
-    if (!entry.control.cancel(args.reason)) {
-      throw new Error(`无法发出任务 ${args.task_id} 的叫停信号，请用 codex_wait 查询结果。`);
-    }
-    const timer = new AbortController();
-    let settledTask: SubagentTask | undefined;
+  }
+  if (!url) throw new Error("请输入 Base URL 或选择已配置接口");
+  return { url, key, saved };
+}
+
+async function fetchModels(url: string, key: string, saved?: CustomEndpointStored) {
+  const result = await fetchModelsFromEndpoint(url, key);
+  if (saved && result.ok && result.resolvedBaseUrl) store.updateEndpointFetchedModels(saved, result.models, result.resolvedBaseUrl);
+  return result;
+}
+
+panelTool("panel_save_endpoint", {
+  id: optionalText, name: optionalText, baseUrl: id, apiKey: optionalText, apiKeyEnv: optionalText,
+  wireApi: z.literal("responses").optional(), setActive: z.boolean().default(false), fetchModels: z.boolean().default(false),
+}, async args => {
+  const saved = store.saveCustomEndpoint(args);
+  let fetchResult = null;
+  if (args.fetchModels) {
     try {
-      settledTask = await Promise.race([
-        entry.pending,
-        delay(5000, undefined, { signal: timer.signal }),
-      ]);
-    } finally {
-      timer.abort();
+      fetchResult = await fetchModels(saved.baseUrl, store.resolveCustomEndpointKey(saved), saved);
+    } catch (error) {
+      fetchResult = { ok: false, models: [], endpointTried: saved.baseUrl, error: scrubSecrets(String(error), store.knownSecrets()) };
     }
-    const latest = settledTask ?? store.findTaskById(args.task_id) ?? existing;
-    const msg = settledTask
-      ? `已确认终止任务 ${args.task_id}`
-      : "已发送终止信号，进程仍在退出中，请稍后检查状态";
-    return {
-      isError: false,
-      content: [{ type: "text", text: msg }],
-      structuredContent: {
-        ok: true,
-        cancelled: Boolean(settledTask),
-        cancelState: settledTask ? "cancelled" : "cancelling",
-        taskId: args.task_id,
-        codexSessionId: latest.codexSessionId ?? null,
-        status: latest.status,
-      },
-    };
-  }),
-);
+  }
+  return { ...panelState(), savedEndpointId: saved.id, fetchResult };
+});
+panelTool("panel_fetch_models", endpoint, async args => {
+  const { url, key, saved } = resolveEndpoint(args);
+  const fetchResult = await fetchModels(url, key, saved);
+  return { ...panelState(), fetchResult };
+});
+panelTool("panel_probe_endpoint", { ...endpoint, model: optionalText }, async args => {
+  const { url, key } = resolveEndpoint(args);
+  const health = await probeEndpointHealth(url, key, args.model);
+  return { ...panelState(), health };
+});
+panelTool("panel_delete_endpoint", { id }, args => {
+  store.deleteCustomEndpoint(args.id);
+  return panelState();
+});
+panelTool("panel_clear_tasks", { scope: z.enum(["finished", "lost", "archived"]).optional(), workdir: optionalText }, args => {
+  const removedCount = store.clearFinishedTasks(args.scope, args.workdir);
+  return { ...panelState(), removedCount };
+});
+const taskKey = { taskId: id };
+panelTool("panel_get_task_detail", { ...taskKey, sinceSeq: since }, args => taskDetail(args.taskId, args.sinceSeq));
+panelTool("panel_cancel_task", { ...taskKey, reason: optionalText }, async args => {
+  const { cancelState, cancelled } = await cancelTask(args.taskId, args.reason, "user");
+  return { ...panelState(), cancelState, cancelled };
+});
+panelTool("panel_extend_timeout", { ...taskKey, extraSec: extra.default(300) }, args => {
+  const result = runningTasks.get(args.taskId)?.control?.extendTimeout(args.extraSec);
+  const task = current(args.taskId);
+  return { ...panelState(), ok: result?.ok ?? false, timeoutAt: result?.timeoutAt ?? task.timeoutAt, timeoutSec: result?.timeoutSec ?? task.timeoutSec };
+});
 
-server.registerTool(
-  "codex_status",
-  {
-    title: "查看 GPT 子代理配置与任务状态",
-    description:
-      "查看当前生效的 GPT 子代理模型、API 提供商、推理强度以及最近的子代理任务列表。",
-    inputSchema: {
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(50)
-        .optional()
-        .default(10)
-        .describe("返回的最近任务条数，默认 10。"),
-    },
-  },
-  guardTool(async (args) => {
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    const recent = state.tasks.slice(0, args.limit ?? 10);
-    const lines = [
-      `当前生效模型: ${state.effective.model} (${state.effective.isOverridden ? "面板覆盖" : "Codex 默认"})`,
-      `API 提供商: ${state.effective.providerDisplayName} (${state.effective.provider}, wire_api = ${state.effective.wireApi})`,
-      ...(state.effective.baseUrl ? [`Base URL: ${state.effective.baseUrl}`] : []),
-      `推理强度: ${state.effective.reasoningEffort}`,
-      `Codex CLI: ${state.codexAvailable ? `可用 (${state.codexBinaryHint})` : `不可用 (${state.codexBinaryHint})`}`,
-      `最近任务 (${recent.length}/${state.tasks.length}):`,
-      ...recent.map(
-        (t) =>
-          `- [${t.status}]${t.status === "lost" ? "（失去跟踪，后台是否停止未知）" : ""} ${t.model}${t.isResume ? " (resume)" : ""} | ${t.taskId} | ${t.durationSec ?? 0}s`,
-      ),
-    ];
-    return {
-      content: [{ type: "text", text: lines.join("\n") }],
-      structuredContent: {
-        effective: state.effective,
-        codexAvailable: state.codexAvailable,
-        recentTasks: recent,
-      },
-    };
-  }),
-);
-
-// 4. App-only tools (hidden from model, callable only by the MCP App UI)
-registerAppTool(
-  server,
-  "panel_get_state",
-  {
-    title: "获取面板最新状态",
-    description: "App-only: 读取共享配置、Codex 配置、模型目录与子代理任务列表。",
-    inputSchema: {},
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async () => {
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    return {
-      content: [{ type: "text", text: "ok" }],
-      structuredContent: state as unknown as Record<string, unknown>,
-    };
-  }),
-);
-
-registerAppTool(
-  server,
-  "panel_update_config",
-  {
-    title: "更新共享默认配置",
-    description: "App-only: 即时更新面板覆盖的模型、提供商或推理强度。",
-    inputSchema: {
-      model: z.string().nullable().optional(),
-      provider: z.string().nullable().optional(),
-      reasoningEffort: z.string().nullable().optional(),
-      addCustomModel: z.string().optional(),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async (args) => {
-    store.updateOverride({
-      model: args.model,
-      provider: args.provider,
-      reasoningEffort: args.reasoningEffort,
-      addCustomModel: args.addCustomModel,
-    });
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    return {
-      content: [{ type: "text", text: "updated" }],
-      structuredContent: state as unknown as Record<string, unknown>,
-    };
-  }),
-);
-
-registerAppTool(
-  server,
-  "panel_reset_config",
-  {
-    title: "恢复继承 Codex 默认",
-    description:
-      "App-only: 清除面板覆盖，恢复继承 ~/.codex/config.toml 默认配置。",
-    inputSchema: {},
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async () => {
-    store.resetOverride();
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    return {
-      content: [{ type: "text", text: "reset" }],
-      structuredContent: state as unknown as Record<string, unknown>,
-    };
-  }),
-);
-
-registerAppTool(
-  server,
-  "panel_save_endpoint",
-  {
-    title: "保存自定义 ChatGPT 接口配置",
-    description:
-      "App-only: 保存自定义 Responses API 的 Base URL 与 API Key，可选激活为当前提供商并立即拉取模型列表。",
-    inputSchema: {
-      id: z.string().optional(),
-      name: z.string().optional(),
-      baseUrl: z.string().min(1),
-      apiKey: z.string().optional(),
-      apiKeyEnv: z.string().optional(),
-      wireApi: z.literal("responses").optional(),
-      setActive: z.boolean().optional().default(true),
-      fetchModels: z.boolean().optional().default(true),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async (args) => {
-    const saved = store.saveCustomEndpoint({
-      id: args.id,
-      name: args.name,
-      baseUrl: args.baseUrl,
-      apiKey: args.apiKey,
-      apiKeyEnv: args.apiKeyEnv,
-      setActive: args.setActive,
-    });
-
-    let fetchResult: Awaited<ReturnType<typeof fetchModelsFromEndpoint>> | null = null;
-
-    if (args.fetchModels) {
-      try {
-        fetchResult = await fetchModelsFromEndpoint(saved.baseUrl, store.resolveCustomEndpointKey(saved));
-      } catch (error) {
-        const message = scrubSecrets(error instanceof Error ? error.message : String(error), store.knownSecrets());
-        fetchResult = { ok: false, models: [], endpointTried: "", error: message };
-      }
-      if (fetchResult.ok && fetchResult.resolvedBaseUrl) {
-        store.updateEndpointFetchedModels(saved, fetchResult.models, fetchResult.resolvedBaseUrl);
-      }
-    }
-
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-
-    return {
-      content: [{ type: "text", text: "saved" }],
-      structuredContent: {
-        ...state,
-        savedEndpointId: saved.id,
-        fetchResult,
-      } as unknown as Record<string, unknown>,
-    };
-  }),
-);
-
-registerAppTool(
-  server,
-  "panel_fetch_models",
-  {
-    title: "从接口拉取可用模型列表",
-    description:
-      "App-only: 根据输入的 URL + API Key 或已保存接口 ID 请求 /models，返回可用模型列表并更新缓存。",
-    inputSchema: {
-      endpointId: z.string().optional(),
-      baseUrl: z.string().optional(),
-      apiKey: z.string().optional(),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async (args) => {
-    const inputUrl = args.baseUrl?.trim();
-    let targetUrl = inputUrl ? normalizeBaseUrl(inputUrl) : "";
-    if (inputUrl && !targetUrl) throw new Error("请输入有效的 Base URL");
-    let targetKey = args.apiKey?.trim() || "";
-    let savedEndpoint: CustomEndpointStored | undefined;
-    const endpointId = args.endpointId?.trim();
-
-    if (endpointId) {
-      const custom = store.findCustomEndpoint(endpointId);
-      const provider = custom ? undefined : store.resolveCodexProviderAuth(endpointId);
-      if (!custom && !provider?.providerFound) {
-        throw new Error(provider?.error ?? `未知接口 ID：${endpointId}`);
-      }
-
-      const configuredUrl = custom?.baseUrl || provider?.baseUrl;
-      const normalizedUrl = configuredUrl ? normalizeBaseUrl(configuredUrl) : "";
-      if (!targetUrl) targetUrl = normalizedUrl;
-      if (targetUrl && targetUrl === normalizedUrl) {
-        if (!targetKey) {
-          if (custom) {
-            targetKey = store.resolveCustomEndpointKey(custom);
-            savedEndpoint = custom;
-          } else {
-            if (provider?.error) throw new Error(provider.error);
-            targetKey = provider?.apiKey ?? "";
-          }
-        } else if (custom && !custom.apiKeyEnv && targetKey === custom.apiKey.trim()) {
-          savedEndpoint = custom;
-        }
-      }
-    }
-
-    if (!targetUrl) throw new Error("请输入 Base URL，或选择含 Base URL 的已配置接口");
-    const fetchResult = await fetchModelsFromEndpoint(targetUrl, targetKey);
-    if (!fetchResult.ok) {
-      const result = toolError(fetchResult.error ?? "拉取模型失败", [targetKey]);
-      return { ...result, structuredContent: { ...result.structuredContent, fetchResult } };
-    }
-    if (savedEndpoint && fetchResult.resolvedBaseUrl) {
-      store.updateEndpointFetchedModels(savedEndpoint, fetchResult.models, fetchResult.resolvedBaseUrl);
-    }
-
-    const state = store.buildPanelState(launchSpec.available, launchSpec.displayHint);
-    return {
-      content: [{ type: "text", text: "fetched" }],
-      structuredContent: { ...state, fetchResult },
-    };
-  }),
-);
-
-registerAppTool(
-  server,
-  "panel_delete_endpoint",
-  {
-    title: "删除自定义接口配置",
-    description: "App-only: 删除已保存的自定义 ChatGPT/OpenAI 接口配置。",
-    inputSchema: {
-      id: z.string().min(1),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async (args) => {
-    store.deleteCustomEndpoint(args.id);
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    return {
-      content: [{ type: "text", text: "deleted" }],
-      structuredContent: state as unknown as Record<string, unknown>,
-    };
-  }),
-);
-
-registerAppTool(
-  server,
-  "panel_clear_tasks",
-  {
-    title: "清理历史任务记录",
-    description: "App-only: 默认仅清理 completed/failed 记录（保留 running 与 lost）；传入 scope='lost' 时单独清理失联记录。",
-    inputSchema: {
-      scope: z.enum(["finished", "lost"]).optional().default("finished"),
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  },
-  guardTool(async (args) => {
-    store.clearFinishedTasks(args.scope);
-    const state = store.buildPanelState(
-      launchSpec.available,
-      launchSpec.displayHint,
-    );
-    return {
-      content: [{ type: "text", text: "cleared" }],
-      structuredContent: state as unknown as Record<string, unknown>,
-    };
-  }),
-);
+function originalScope(task: SubagentTask) {
+  return { title: task.title, groupId: task.groupId, workdir: task.workdir, mode: task.mode, sandbox: task.sandbox,
+    ownedFiles: task.ownedFiles, forbiddenFiles: task.forbiddenFiles, acceptanceCriteria: task.acceptanceCriteria,
+    validation: task.validation, validationCommand: task.validationCommand };
+}
+const overrides = { model: optionalText, reasoningEffort: optionalText };
+const followUp = { ...taskKey, ...overrides, prompt: id };
+panelTool("panel_steer_task", { ...taskKey, prompt: id }, async args => {
+  const stopped = await cancelTask(args.taskId, "用户纠偏", "user");
+  if (!["cancelled", "already_finished"].includes(stopped.cancelState) || !stopped.codexSessionId) {
+    return { ...panelState(), newTaskId: null, message: !stopped.codexSessionId ? "尚无可续接的会话 ID" : `未确认退出：${stopped.cancelState}` };
+  }
+  const newTaskId = await launch({ ...originalScope(current(args.taskId)), taskKind: "resume", resumeSessionId: stopped.codexSessionId, prompt: args.prompt });
+  return { ...panelState(), newTaskId, message: "已续接纠偏" };
+});
+panelTool("panel_resume_task", { ...followUp, allowTakeover: flag }, async args => {
+  const newTaskId = await launch({ ...originalScope(current(args.taskId)), taskKind: "resume", resumeSessionId: args.taskId,
+    prompt: args.prompt, model: args.model, reasoningEffort: args.reasoningEffort, allowTakeover: args.allowTakeover });
+  return { ...panelState(), newTaskId };
+});
+panelTool("panel_fork_task", { ...followUp, title: optionalText, worktree: flag }, async args => {
+  const task = current(args.taskId);
+  const newTaskId = await launch({ ...originalScope(task), taskKind: "fork", resumeSessionId: task.taskId, prompt: args.prompt,
+    title: args.title ?? task.title, worktree: args.worktree, model: args.model, reasoningEffort: args.reasoningEffort });
+  return { ...panelState(), newTaskId };
+});
+panelTool("panel_retry_task", { ...taskKey, ...overrides, provider: optionalText }, async args => {
+  const task = current(args.taskId);
+  const review = task.taskKind === "review";
+  const newTaskId = await launch({ ...originalScope(task), taskKind: review ? "review" : "run",
+    reviewTarget: review ? reviewTargets.get(task.taskId) ?? { kind: task.promptPreview ? "custom" : "uncommitted", title: task.title } : undefined,
+    prompt: task.promptPreview, model: args.model ?? (task.modelExplicit ? task.model : "inherit"),
+    provider: args.provider ?? task.providerId, reasoningEffort: args.reasoningEffort ?? (task.effortExplicit ? task.reasoningEffort : "inherit"),
+    worktree: task.worktree, images: task.images, addDirs: task.addDirs, profile: task.profile, ephemeral: task.ephemeral,
+    timeoutSec: task.timeoutSec, useOutputSchema: task.useOutputSchema });
+  return { ...panelState(), newTaskId };
+});
+panelTool("panel_set_review_status", { ...taskKey, reviewStatus, reviewNote: optionalText }, args => {
+  store.setReviewStatus(args.taskId, args.reviewStatus, args.reviewNote);
+  return panelState();
+});
+panelTool("panel_manage_task", { ...taskKey, action: z.enum(["pin", "unpin", "archive", "unarchive", "delete"]) }, args => {
+  store.manageTask(args.taskId, args.action);
+  return panelState();
+});
 
 async function main() {
   const transport = new StdioServerTransport();

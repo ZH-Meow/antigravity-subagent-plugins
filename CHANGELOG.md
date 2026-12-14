@@ -2,6 +2,14 @@
 
 本仓库完整记录 `gpt-codex-subagent` 与 `claude-code-subagent` 历经多轮实战评测与红队边界测试后的迭代加固历史。
 
+## Round 8 — GPT 子代理全面升级为「子代理工作台」（`gpt-codex-subagent v2.0.0`）
+
+- **任务优先 4-Tab 响应式工作台面板**：重构 MCP App 面板为「任务」「会话树」「模型与预设」「接口设置」四视图，适配侧边栏抽屉与宽屏分栏；支持项目/状态/关键词筛选、任务组折叠、运行中与置顶置顶、冲突提醒横幅、自适应轮询与断连过期提示；修复“仅保存接口”默认切换活跃提供商、跨接口模型混排等问题。
+- **实时活动时间线与直接操控**：结构化解析 Codex JSONL 事件，按 `itemId` 合并命令耗时与退出码、完整记录文件修改与 `turn.completed` Token 用量；面板可直接查看完整脱敏输出与交付清单，并支持直接叫停、`+5 分钟` 动态续期、一键纠偏（安全终止并自动续接）、直接续接、分叉探索、换模型重试、置顶/归档/删除及独立验收标记（`pending / approved / rejected`）。
+- **新版 Codex CLI 能力全量接入**：新增 `codex_fork`（会话分叉）、`codex_review`（原生只读代码审查）、`codex_result`（分级读取全文与标记验收状态）；支持 `--image` 识图、`--worktree` 隔离并行、`--add-dir` 跨目录、`--profile` 与 6 大内置场景预设、`--ephemeral` 无痕模式及按需 `--output-schema` 结构化交付单。
+- **批量并行调度、动态超时与范围核验**：`codex_wait` 支持批量 `task_ids` + `until: "any" | "all" | "attention" | "change"` + `since_seq` 增量游标 + 运行中 `extend_timeout_sec` 续期；`xhigh / ultra / max` 默认超时提升至 900s；细分 `running / cancelling / completed / cancelled / timed_out / failed / lost` 与结构化 `errorCode`；新增 `request_id` 幂等防重派、只读 Git 改动与 `owned_files / forbidden_files` 越界交叉核验，以及 `/models` + `/responses` 双阶段接口体检（含 TTFB 延迟探测）。
+- **100% 向后兼容 v1.3.x 数据**：无缝读取旧版 `shared-config.json` 与 `tasks.json`，自动执行 200 条历史淘汰（永久保护运行中、失联与置顶任务）。
+
 ## Round 7 — Codex 来源精准校验、旧任务原子回写迁移与「继承 CLI」准确展示（`gpt-codex-subagent v1.3.5`）
 
 - **彻底移除 `panel_` 前缀误判**：任务新增 `providerSource`（`codex` / `panel` / `builtin` / `inherit`），按真实来源、当前可用列表与删除记录校验；`~/.codex/config.toml` 中真实存在的提供商（如 `panel_corp`）可正常新建与续接，新建自定义接口同时避开 `config.toml` 现有 ID。

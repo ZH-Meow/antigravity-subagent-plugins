@@ -14,8 +14,15 @@ import type {
   PanelState,
   ProviderInfo,
   ReasoningEffort,
+  ReviewStatus,
+  ScopeCheckResult,
+  ScopeConflictWarning,
   SharedConfigOverride,
   SubagentTask,
+  TaskDetailPayload,
+  TaskEvent,
+  TaskHandoff,
+  TaskPreset,
 } from "./types.js";
 
 const VALID_EFFORTS = new Set<string>([
@@ -27,16 +34,45 @@ const VALID_EFFORTS = new Set<string>([
   "max",
 ]);
 
-const MAX_TASKS = 100;
+const MAX_TASKS = 200;
+const MAX_EVENT_BYTES = 2 * 1024 * 1024;
 const INSTANCE_ID = `${process.pid}_${crypto.randomUUID()}`;
 const LOCK_MAX_AGE_MS = 30_000;
 const LOCK_WAIT_MS = 750;
 const LOCK_BACKOFF = new Int32Array(new SharedArrayBuffer(4));
-const TASK_STATUSES = new Set(["running", "completed", "failed", "lost"]);
+const TASK_STATUSES = new Set(["running", "cancelling", "completed", "cancelled", "timed_out", "failed", "lost"]);
+const isActive = (task: SubagentTask) => task.status === "running" || task.status === "cancelling";
+const pendingReview = (task: SubagentTask) => task.status === "completed" &&
+  (task.reviewStatus === "pending" || task.reviewStatus === "unreviewed");
 const OPENAI_BASE_URL = "https://api.openai.com/v1";
+
+export const BUILTIN_PRESETS: TaskPreset[] = [
+  { id: "quick_fix", name: "快速小修", description: "小范围修复并验证", builtin: true,
+    mode: "implement", reasoningEffort: "low", sandbox: "workspace-write", timeoutSec: 180, validation: "targeted" },
+  { id: "daily_code", name: "日常编码", description: "实现功能并运行相关检查", builtin: true,
+    mode: "implement", reasoningEffort: "medium", sandbox: "workspace-write", timeoutSec: 600, validation: "targeted" },
+  { id: "deep_solve", name: "深度攻坚", description: "排查复杂问题并验证修复", builtin: true,
+    mode: "implement", reasoningEffort: "xhigh", sandbox: "workspace-write", timeoutSec: 1200, validation: "targeted" },
+  { id: "readonly_analysis", name: "只读分析", description: "分析代码与问题根因", builtin: true,
+    mode: "research", reasoningEffort: "high", sandbox: "read-only", timeoutSec: 600, validation: "none" },
+  { id: "code_review", name: "独立审查", description: "独立检查变更和回归风险", builtin: true,
+    mode: "review", reasoningEffort: "high", sandbox: "read-only", timeoutSec: 600, validation: "none" },
+  { id: "ephemeral_ask", name: "无痕咨询", description: "只读问答，不保存输出和事件", builtin: true,
+    mode: "free", reasoningEffort: "medium", sandbox: "read-only", timeoutSec: 300, validation: "none", ephemeral: true },
+];
 
 export function getCodexHome(): string {
   return process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+}
+
+function scrubData<Value>(value: Value, secrets: string[]): Value {
+  return JSON.parse(JSON.stringify(value, (_key, entry) =>
+    typeof entry === "string" ? scrubSecrets(entry, secrets) : entry));
+}
+
+function normalizedPath(value: string): string {
+  const normalized = path.posix.normalize(value.replaceAll("\\", "/")).replace(/\/$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
 function isMissing(error: unknown): boolean {
@@ -196,7 +232,7 @@ export class StateStore {
   }
 
   private cleanupStaleRunningTasks(): void {
-    if (!this.readTasks().some((task) => task.status === "running" && !ownerIsAlive(task.instanceId))) return;
+    if (!this.readTasks().some((task) => isActive(task) && !ownerIsAlive(task.instanceId))) return;
     withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
       const secrets = this.knownSecrets();
@@ -205,13 +241,14 @@ export class StateStore {
   }
 
   private markStaleRunningTasks(tasks: SubagentTask[], secrets: string[]): boolean {
-    const stale = tasks.filter((task) => task.status === "running" && !ownerIsAlive(task.instanceId));
+    const stale = tasks.filter((task) => isActive(task) && !ownerIsAlive(task.instanceId));
     const now = Date.now();
     for (const task of stale) {
       task.status = "lost";
       task.finishedAt = new Date(now).toISOString();
       task.durationSec = Math.max(0, (now - Date.parse(task.startedAt)) / 1000);
       task.error = "负责运行任务的 MCP 进程已退出，已失去进程跟踪（后台子进程是否停止仍未知）";
+      if (task.ephemeral) continue;
       task.outputFile = this.taskOutputPath(task.taskId);
       fs.mkdirSync(path.dirname(task.outputFile), { recursive: true });
       try {
@@ -385,6 +422,9 @@ export class StateStore {
           ? parsed.provider.trim()
           : null,
       reasoningEffort: effort,
+      activePresetId: typeof parsed?.activePresetId === "string" ? parsed.activePresetId.trim() || null : null,
+      customPresets: Array.isArray(parsed?.customPresets)
+        ? parsed.customPresets.filter((preset) => typeof preset?.id === "string" && preset.id.trim()) : [],
       customModels: Array.isArray(parsed?.customModels)
         ? parsed.customModels.filter(
             (m): m is string => typeof m === "string" && m.trim().length > 0,
@@ -521,7 +561,26 @@ export class StateStore {
     return true;
   }
 
+  getPresets(override = this.readOverride()): TaskPreset[] {
+    return [...BUILTIN_PRESETS, ...(override.customPresets ?? [])];
+  }
+
+  findPreset(id: string): TaskPreset | undefined {
+    return this.getPresets().find((preset) => preset.id === id.trim());
+  }
+
+  applyPreset(presetId: string): SharedConfigOverride {
+    return withFileLock(this.configPath, () => {
+      const preset = this.findPreset(presetId);
+      if (!preset) throw new Error("未知预设：" + presetId);
+      const { model, provider, reasoningEffort } = preset;
+      return this.updateOverrideLocked({ model, provider, reasoningEffort, activePresetId: preset.id });
+    });
+  }
+
   updateOverride(patch: {
+    activePresetId?: string | null;
+    customPresets?: TaskPreset[];
     model?: string | null;
     provider?: string | null;
     reasoningEffort?: string | null;
@@ -532,6 +591,8 @@ export class StateStore {
 
   private updateOverrideLocked(patch: Parameters<StateStore["updateOverride"]>[0]): SharedConfigOverride {
     const current = this.readOverride();
+    if (patch.activePresetId !== undefined) current.activePresetId = patch.activePresetId?.trim() || null;
+    if (patch.customPresets !== undefined) current.customPresets = patch.customPresets;
     if (patch.model !== undefined) {
       const m = patch.model ? patch.model.trim() : null;
       current.model = m || null;
@@ -573,6 +634,8 @@ export class StateStore {
       provider: null,
       reasoningEffort: null,
       customModels: current.customModels,
+      activePresetId: null,
+      customPresets: current.customPresets,
       customEndpoints: current.customEndpoints,
       deletedEndpointIds: current.deletedEndpointIds,
       updatedAt: new Date().toISOString(),
@@ -676,34 +739,26 @@ export class StateStore {
     const codexHome = getCodexHome();
     const seen = new Map<string, ModelCatalogItem>();
 
+    const defaultId = codexDefault.provider || "openai";
     const addModel = (item: ModelCatalogItem) => {
       const slug = item.slug.trim();
       if (!slug) return;
-      if (!seen.has(slug)) {
-        seen.set(slug, { ...item, slug });
+      const endpointId = item.endpointId ?? (item.source === "custom" ? effectiveProviderId : defaultId);
+      const endpointName = item.endpointName ?? override.customEndpoints.find((ep) => ep.id === endpointId)?.name ?? endpointId;
+      const key = JSON.stringify([endpointId, slug]);
+      const existing = seen.get(key);
+      if (existing) {
+        existing.supportedReasoningLevels ??= item.supportedReasoningLevels;
+      } else {
+        seen.set(key, { ...item, slug, endpointId, endpointName, isCurrentProvider: endpointId === effectiveProviderId });
       }
     };
 
-    // 1. Prioritize live-fetched models from the currently active custom endpoint
-    const activeEndpoint = override.customEndpoints.find(
-      (ep) => ep.id === effectiveProviderId,
-    );
-    if (activeEndpoint && activeEndpoint.fetchedModels.length > 0) {
-      for (const m of activeEndpoint.fetchedModels) {
-        addModel({
-          slug: m,
-          displayName: m,
-          description: `来自接口「${activeEndpoint.name}」(${activeEndpoint.baseUrl})`,
-          source: "fetched",
-        });
-      }
-    }
-
-    // 2. Also include fetched models from any other custom endpoint if active one has none
     for (const ep of override.customEndpoints) {
-      if (ep.id === effectiveProviderId) continue;
       for (const m of ep.fetchedModels) {
         addModel({
+          endpointId: ep.id,
+          endpointName: ep.name,
           slug: m,
           displayName: m,
           description: `已缓存自「${ep.name}」`,
@@ -808,7 +863,7 @@ export class StateStore {
       });
     }
 
-    return Array.from(seen.values());
+    return [...seen.values()].sort((left, right) => Number(right.isCurrentProvider) - Number(left.isCurrentProvider));
   }
 
   resolveEffective(
@@ -835,6 +890,9 @@ export class StateStore {
       baseUrl: providerObj?.baseUrl,
       wireApi,
       reasoningEffort,
+      modelSource: modelOverridden ? "panel" : codexDefault.model ? "codex" : "fallback",
+      providerConfigSource: providerOverridden ? "panel" : codexDefault.provider ? "codex" : "fallback",
+      effortSource: effortOverridden ? "panel" : codexDefault.reasoningEffort ? "codex" : "fallback",
       modelOverridden,
       providerOverridden,
       effortOverridden,
@@ -857,12 +915,9 @@ export class StateStore {
   }
 
   sanitizeTask(task: SubagentTask, secrets: string[]): SubagentTask {
-    const safe = { ...task };
-    const fields = ["model", "provider", "providerId", "reasoningEffort", "workdir", "promptPreview", "summary", "error", "codexSessionId", "parentSessionId"] as const;
-    for (const field of fields) {
-      if (typeof safe[field] === "string") safe[field] = scrubSecrets(safe[field], secrets);
-    }
-    return safe;
+    const safe = scrubData(task, secrets);
+    return { ...safe, taskId: task.taskId, instanceId: task.instanceId, status: task.status,
+      startedAt: task.startedAt, finishedAt: task.finishedAt };
   }
 
   findTaskById(taskId: string): SubagentTask | undefined {
@@ -871,12 +926,88 @@ export class StateStore {
   }
 
   private writeTasks(tasks: SubagentTask[], secrets: string[]): void {
-    writeJsonAtomic(this.tasksPath, tasks.map((task) => this.sanitizeTask(task, secrets)));
+    let finished = 0;
+    const removed: SubagentTask[] = [];
+    const retained = tasks.filter((task) => {
+      if (isActive(task) || task.status === "lost" || task.pinned || ++finished <= MAX_TASKS) return true;
+      removed.push(task);
+      return false;
+    });
+    writeJsonAtomic(this.tasksPath, retained.map((task) => {
+      const safe = this.sanitizeTask(task, secrets);
+      if (!safe.ephemeral) return safe;
+      return { ...safe, promptPreview: "[无痕任务]", summary: undefined, outputFile: undefined,
+        recentEvents: undefined, currentCommand: undefined, handoff: undefined, scopeCheck: undefined,
+        validationCommand: undefined, acceptanceCriteria: undefined, error: safe.error ? "[无痕任务异常]" : undefined };
+    }));
+    for (const task of removed) this.removeTaskFiles(task.taskId);
+  }
+
+  private taskPaths(taskId: string) {
+    if (!/^[\w-]+$/.test(taskId)) throw new Error("任务 ID 格式无效");
+    return {
+      output: path.join(this.dataDir, "outputs", taskId + ".txt"),
+      events: path.join(this.dataDir, "events", taskId + ".jsonl"),
+      artifacts: path.join(this.dataDir, "artifacts", taskId),
+    };
   }
 
   private taskOutputPath(taskId: string): string {
-    if (!/^[\w-]+$/.test(taskId)) throw new Error("任务 ID 格式无效");
-    return path.join(this.dataDir, "outputs", `${taskId}.txt`);
+    return this.taskPaths(taskId).output;
+  }
+
+  private removeTaskFiles(taskId: string): void {
+    const files = this.taskPaths(taskId);
+    for (const file of Object.values(files)) {
+      try {
+        fs.rmSync(file, { force: true, recursive: file === files.artifacts });
+      } catch {}
+    }
+  }
+
+  appendTaskEvent(taskId: string, event: TaskEvent, secrets = this.knownSecrets()): void {
+    const { events } = this.taskPaths(taskId);
+    if (this.readTasks().find((task) => task.taskId === taskId)?.ephemeral) return;
+    const line = JSON.stringify(scrubData(event, secrets)) + "\n";
+    fs.mkdirSync(path.dirname(events), { recursive: true });
+    withFileLock(events, () => {
+      const size = fs.statSync(events, { throwIfNoEntry: false })?.size ?? 0;
+      if (size + Buffer.byteLength(line) <= MAX_EVENT_BYTES) fs.appendFileSync(events, line, { mode: 0o600 });
+    });
+  }
+
+  readTaskEvents(taskId: string, sinceSeq = 0, limit = 200): TaskEvent[] {
+    const { events } = this.taskPaths(taskId);
+    const result: TaskEvent[] = [];
+    if (limit <= 0) return result;
+    try {
+      for (const line of fs.readFileSync(events, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const event = JSON.parse(line) as TaskEvent;
+          if (event.seq > sinceSeq) result.push(event);
+        } catch { continue; }
+        if (result.length >= limit) break;
+      }
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
+    return result;
+  }
+
+  writeTaskArtifacts(taskId: string, handoff?: TaskHandoff, scopeCheck?: ScopeCheckResult, secrets = this.knownSecrets()): void {
+    const { artifacts } = this.taskPaths(taskId);
+    if (this.readTasks().find((task) => task.taskId === taskId)?.ephemeral) return;
+    if (handoff) writeJsonAtomic(path.join(artifacts, "handoff.json"), scrubData(handoff, secrets));
+    if (scopeCheck) writeJsonAtomic(path.join(artifacts, "changes.json"), scrubData(scopeCheck, secrets));
+  }
+
+  readTaskArtifacts(taskId: string): { handoff: TaskHandoff | null; scopeCheck: ScopeCheckResult | null } {
+    const { artifacts } = this.taskPaths(taskId);
+    return {
+      handoff: readJsonSafe<TaskHandoff>(path.join(artifacts, "handoff.json")),
+      scopeCheck: readJsonSafe<ScopeCheckResult>(path.join(artifacts, "changes.json")),
+    };
   }
 
   readTaskOutput(taskId: string): string | undefined {
@@ -889,6 +1020,12 @@ export class StateStore {
   }
 
   finishTask(task: SubagentTask, output: string, secrets = this.knownSecrets()): void {
+    if (task.ephemeral) {
+      this.removeTaskFiles(task.taskId);
+      this.upsertTask(task, secrets);
+      return;
+    }
+    if (task.handoff || task.scopeCheck) this.writeTaskArtifacts(task.taskId, task.handoff, task.scopeCheck, secrets);
     const outputFile = this.taskOutputPath(task.taskId);
     writeAtomic(outputFile, scrubSecrets(output, secrets));
     task.outputFile = outputFile;
@@ -906,7 +1043,7 @@ export class StateStore {
       const tasks = this.readTasks();
       const cleaned = this.markStaleRunningTasks(tasks, secrets);
       if (exclusiveSessionId) {
-        const conflict = tasks.find((existing) => existing.status === "running" &&
+        const conflict = tasks.find((existing) => isActive(existing) &&
           (existing.codexSessionId === exclusiveSessionId || existing.parentSessionId === exclusiveSessionId));
         if (conflict) {
           if (cleaned) this.writeTasks(tasks, secrets);
@@ -933,7 +1070,10 @@ export class StateStore {
     withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
       const idx = tasks.findIndex((existing) => existing.taskId === task.taskId);
-      if (idx >= 0) tasks[idx] = task;
+      if (idx >= 0) {
+        const previous = tasks[idx];
+        tasks[idx] = { ...task, pinned: previous.pinned ?? task.pinned, archived: previous.archived ?? task.archived };
+      }
       else tasks.unshift(task);
       this.writeTasks(tasks, secrets);
     });
@@ -948,13 +1088,54 @@ export class StateStore {
     );
   }
 
-  clearFinishedTasks(scope: "finished" | "lost" = "finished"): number {
+  findTaskByRequestId(requestId: string): SubagentTask | undefined {
+    const id = requestId.trim();
+    if (!id) return undefined;
+    this.cleanupStaleRunningTasks();
+    return this.readTasks().find((task) => task.requestId === id);
+  }
+
+  setReviewStatus(taskId: string, reviewStatus: ReviewStatus, reviewNote?: string): SubagentTask {
     return withFileLock(this.tasksPath, () => {
       const tasks = this.readTasks();
-      const shouldRemove = (task: SubagentTask) =>
-        scope === "lost"
-          ? task.status === "lost"
-          : task.status === "completed" || task.status === "failed";
+      const task = tasks.find((entry) => entry.taskId === taskId);
+      if (!task) throw new Error("任务不存在：" + taskId);
+      task.reviewStatus = reviewStatus;
+      task.reviewNote = reviewNote?.trim() || undefined;
+      const secrets = this.knownSecrets();
+      this.writeTasks(tasks, secrets);
+      return this.sanitizeTask(task, secrets);
+    });
+  }
+
+  manageTask(taskId: string, action: "pin" | "unpin" | "archive" | "unarchive" | "delete"): boolean {
+    return withFileLock(this.tasksPath, () => {
+      const tasks = this.readTasks();
+      const task = tasks.find((entry) => entry.taskId === taskId);
+      if (!task) return false;
+      if (action === "delete") {
+        if (isActive(task)) return false;
+        tasks.splice(tasks.indexOf(task), 1);
+      } else if (action === "pin" || action === "unpin") {
+        task.pinned = action === "pin";
+      } else {
+        task.archived = action === "archive";
+      }
+      this.writeTasks(tasks, this.knownSecrets());
+      if (action === "delete") this.removeTaskFiles(taskId);
+      return true;
+    });
+  }
+
+  clearFinishedTasks(scope: "finished" | "lost" | "archived" = "finished", workdir?: string): number {
+    return withFileLock(this.tasksPath, () => {
+      const tasks = this.readTasks();
+      const shouldRemove = (task: SubagentTask) => {
+        if (isActive(task) || (workdir && normalizedPath(workdir) !== normalizedPath(task.workdir))) return false;
+        if (scope === "archived") return task.archived;
+        if (scope === "lost") return task.status === "lost";
+        return !task.pinned && task.status !== "lost";
+      };
       const removed: SubagentTask[] = [];
       const remaining = tasks.filter((task) => {
         if (!shouldRemove(task)) return true;
@@ -962,16 +1143,57 @@ export class StateStore {
         return false;
       });
       this.writeTasks(remaining, this.knownSecrets());
-      for (const task of removed) {
-        try {
-          fs.rmSync(this.taskOutputPath(task.taskId), { force: true });
-        } catch {}
-      }
+      for (const task of removed) this.removeTaskFiles(task.taskId);
       return removed.length;
     });
   }
 
-  buildPanelState(codexAvailable: boolean, codexBinaryHint: string): PanelState {
+  detectScopeConflicts(tasks = this.readTasks()): ScopeConflictWarning[] {
+    const warnings: ScopeConflictWarning[] = [];
+    const candidates = tasks.filter((task) => isActive(task) || (pendingReview(task) && !task.archived));
+    for (const [index, first] of candidates.entries()) {
+      for (const second of candidates.slice(index + 1)) {
+        if (normalizedPath(first.workdir) !== normalizedPath(second.workdir)) continue;
+        const report = (kind: ScopeConflictWarning["kind"], fileOrPattern: string) => {
+          const label = kind === "declared_overlap" ? "声明范围重叠" : "实际修改冲突";
+          warnings.push({ kind, fileOrPattern, workdir: first.workdir, taskIds: [first.taskId, second.taskId],
+            groupId: first.groupId === second.groupId ? first.groupId : undefined, message: label + "：" + fileOrPattern });
+        };
+        if (isActive(first) && isActive(second)) {
+          const patterns = (second.ownedFiles ?? []).map(normalizedPath);
+          for (const file of new Set((first.ownedFiles ?? []).map(normalizedPath))) {
+            const match = patterns.find((pattern) => file === pattern || file.startsWith(pattern + "/") ||
+              pattern.startsWith(file + "/") || path.matchesGlob(file, pattern) || path.matchesGlob(pattern, file));
+            if (match) report("declared_overlap", file);
+          }
+        }
+        const observed = new Set((second.observedFiles ?? second.scopeCheck?.observedFiles ?? []).map(normalizedPath));
+        for (const file of new Set((first.observedFiles ?? first.scopeCheck?.observedFiles ?? []).map(normalizedPath))) {
+          if (observed.has(file)) report("observed_collision", file);
+        }
+      }
+    }
+    return warnings;
+  }
+
+  getTaskDetail(taskId: string, liveOverlay?: Partial<SubagentTask>, liveActive = false, canControl = false): TaskDetailPayload {
+    const stored = this.findTaskById(taskId);
+    if (!stored) throw new Error("任务不存在：" + taskId);
+    const secrets = this.knownSecrets();
+    const task = this.sanitizeTask({ ...stored, ...liveOverlay, taskId }, secrets);
+    const artifacts = this.readTaskArtifacts(taskId);
+    const events = new Map(this.readTaskEvents(taskId, 0, Infinity).map((event) => [event.seq, event]));
+    for (const event of task.recentEvents ?? []) events.set(event.seq, event);
+    return {
+      task, liveActive, canControl,
+      output: scrubSecrets(this.readTaskOutput(taskId) ?? "", secrets),
+      events: [...events.values()].sort((left, right) => left.seq - right.seq),
+      handoff: task.handoff ?? artifacts.handoff,
+      scopeCheck: task.scopeCheck ?? artifacts.scopeCheck,
+    };
+  }
+
+  buildPanelState(codexAvailable: boolean, codexBinaryHint: string, liveOverlay?: Map<string, Partial<SubagentTask>>): PanelState {
     const override = this.readOverride();
     const { codexDefault, providers: codexProviders } = this.readCodexToml();
     const providers = this.getAllProviders(codexProviders, override);
@@ -983,20 +1205,23 @@ export class StateStore {
     );
     const secrets = this.knownSecrets();
     this.cleanupStaleRunningTasks();
-    let visibleFinished = 0;
-    const tasks = this.readTasks()
-      .filter((task) => task.status === "running" || task.status === "lost" || ++visibleFinished <= MAX_TASKS)
-      .map((task) => {
-      const t = this.sanitizeTask(task, secrets);
-      if (t.status === "running") {
-        const elapsed = Math.max(
-          0,
-          (Date.now() - Date.parse(t.startedAt)) / 1000,
-        );
-        return { ...t, durationSec: Number(elapsed.toFixed(1)) };
+    const tasks = this.readTasks().map((stored) => {
+      const task = this.sanitizeTask({ ...stored, ...liveOverlay?.get(stored.taskId) }, secrets);
+      if (isActive(task)) {
+        const elapsed = Math.max(0, (Date.now() - Date.parse(task.startedAt)) / 1000);
+        task.durationSec = Number(elapsed.toFixed(1));
       }
-      return t;
+      return task;
     });
+    const usageTotals = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0, taskCount: 0 };
+    for (const { usage } of tasks) {
+      if (!usage) continue;
+      usageTotals.taskCount++;
+      usageTotals.inputTokens += usage.inputTokens ?? 0;
+      usageTotals.cachedInputTokens += usage.cachedInputTokens ?? 0;
+      usageTotals.outputTokens += usage.outputTokens ?? 0;
+      usageTotals.totalTokens += usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+    }
 
     const customEndpoints: CustomEndpointView[] = override.customEndpoints.map(
       (ep) => ({
@@ -1015,6 +1240,7 @@ export class StateStore {
     return {
       effective,
       override: {
+        activePresetId: override.activePresetId ?? null,
         model: override.model,
         provider: override.provider,
         reasoningEffort: override.reasoningEffort,
@@ -1025,6 +1251,16 @@ export class StateStore {
       codexDefault,
       providers,
       models,
+      presets: this.getPresets(override),
+      conflicts: this.detectScopeConflicts(tasks),
+      stats: {
+        runningCount: tasks.filter(isActive).length,
+        pendingReviewCount: tasks.filter(pendingReview).length,
+        attentionCount: tasks.filter((task) => ["failed", "timed_out", "lost"].includes(task.status) || task.reviewStatus === "rejected").length,
+        completedCount: tasks.filter((task) => task.status === "completed").length,
+        totalCount: tasks.length,
+        usageTotals,
+      },
       tasks,
       codexAvailable,
       codexBinaryHint,

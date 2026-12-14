@@ -42,7 +42,7 @@ const html = `<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GPT 子代理模型面板</title>
+  <title>GPT 子代理工作台</title>
   <style>${cssCode}</style>
 </head>
 <body>

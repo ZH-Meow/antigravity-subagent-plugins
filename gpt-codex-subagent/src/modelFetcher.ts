@@ -1,4 +1,5 @@
 import { scrubSecrets } from "./secrets.js";
+import type { EndpointHealthResult } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -232,4 +233,78 @@ export async function fetchModelsFromEndpoint(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function probeEndpointHealth(
+  rawBaseUrl: string,
+  apiKey?: string,
+  model?: string,
+  timeoutMs = 15_000,
+): Promise<EndpointHealthResult> {
+  const modelsRes = await fetchModelsFromEndpoint(rawBaseUrl, apiKey, Math.min(timeoutMs, 10_000));
+  const probeModel = model?.trim() || modelsRes.models[0];
+  const baseUrl = modelsRes.resolvedBaseUrl || normalizeBaseUrl(rawBaseUrl);
+  const key = apiKey?.trim();
+  const secrets = key ? [key] : [];
+  const result: EndpointHealthResult = {
+    ok: false,
+    endpointTried: scrubSecrets(modelsRes.endpointTried, secrets),
+    resolvedBaseUrl: baseUrl ? scrubSecrets(baseUrl, secrets) : undefined,
+    modelsOk: modelsRes.ok,
+    modelsCount: modelsRes.models.length,
+    checkedAt: new Date().toISOString(),
+  };
+  if (!baseUrl || !probeModel) {
+    result.statusCode = modelsRes.statusCode;
+    result.error = scrubSecrets(modelsRes.error || "没有可用于探测的模型", secrets);
+    return result;
+  }
+
+  const responsesUrl = `${baseUrl}/responses`;
+  result.endpointTried = scrubSecrets(responsesUrl, secrets);
+  result.responsesOk = false;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const start = Date.now();
+  let error = modelsRes.error;
+  try {
+    const response = await fetch(responsesUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: probeModel, input: "ping", max_output_tokens: 16 }),
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    result.ttfbMs = Date.now() - start;
+    const { status } = response;
+    result.statusCode = status;
+    result.responsesOk = response.ok;
+    result.ok = modelsRes.ok && response.ok;
+    const http = `HTTP ${status}`;
+    if (status === 401 || status === 403) {
+      error = `鉴权失败（${http}），请检查 API Key`;
+    } else if (status === 404 || status === 405) {
+      error = `接口可能不支持 Responses 协议（${http}）`;
+    } else if (status === 429) {
+      error = `接口连通，但网关限流（${http}）`;
+    } else if (!response.ok) {
+      const text = await readBoundedBody(response, controller.signal);
+      let detail = text.trim();
+      try {
+        const payload = JSON.parse(text);
+        const message = payload?.error?.message ?? payload?.error ?? payload?.message;
+        detail = typeof message === "string" ? message : "";
+      } catch {}
+      error = detail ? `${http}: ${detail}` : http;
+    }
+  } catch (err) {
+    error = controller.signal.aborted ? "Responses 探测超时" : err instanceof Error ? err.message : String(err);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  if (error) result.error = scrubSecrets(error, secrets).slice(0, 160);
+  return result;
 }

@@ -1,8 +1,8 @@
 {
   "name": "gpt-codex-subagent",
-  "displayName": "GPT 子代理 (Codex)",
-  "version": "1.3.5",
-  "description": "调用本地 Codex CLI 作为 GPT 编程子代理，将代码编写外包给 GPT，并在侧边栏提供可视化模型切换与子代理任务监控面板。",
+  "displayName": "GPT 子代理工作台 (Codex)",
+  "version": "2.0.0",
+  "description": "面向 Antigravity 的 GPT 编程子代理工作台：支持批量并行调度、实时活动时间线、会话树与分叉（Fork）、原生代码审查（Review）、多模态识图、Worktree 隔离、文件所有权冲突预警、结构化交付与可视化操控面板。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 GPT 子代理模型面板，查看当前生效模型和历史任务",

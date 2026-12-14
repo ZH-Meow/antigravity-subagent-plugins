@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { CustomEndpointStored, SandboxMode, SubagentTask } from "./types.js";
+import type { CustomEndpointStored, SandboxMode, SubagentTask, TaskErrorMeta, TaskEvent, TaskHandoff, TaskKind, TaskMode, ValidationStrategy } from "./types.js";
+import { inspectWorkspaceAndScope } from "./gitInspector.js";
 import { scrubSecrets } from "./secrets.js";
 import { generateTaskId, type StateStore } from "./state.js";
 
@@ -105,12 +106,34 @@ export function detectCodexBinary(): CodexLaunchSpec {
 }
 
 export interface RunningTaskControl {
-  cancel: (reason?: string) => boolean;
+  cancel: (reason?: string, cancelledBy?: "user" | "agent") => boolean;
+  extendTimeout: (extraSec: number) => { ok: boolean; timeoutAt?: string; timeoutSec?: number };
   getRecentActivity: () => string[];
+  getRecentEvents: (sinceSeq?: number) => TaskEvent[];
+  getLiveSnapshot: () => Partial<SubagentTask>;
+  waitForNextEvent: (sinceSeq: number, timeoutMs: number) => Promise<boolean>;
 }
 
 export interface RunCodexOptions {
   prompt: string;
+  taskKind?: TaskKind;
+  title?: string;
+  groupId?: string;
+  mode?: TaskMode;
+  presetId?: string;
+  profile?: string;
+  images?: string[];
+  addDirs?: string[];
+  worktree?: boolean;
+  ephemeral?: boolean;
+  useOutputSchema?: boolean;
+  ownedFiles?: string[];
+  forbiddenFiles?: string[];
+  acceptanceCriteria?: string[];
+  validation?: ValidationStrategy;
+  validationCommand?: string;
+  requestId?: string;
+  reviewTarget?: { kind: "uncommitted" | "base" | "commit" | "custom"; baseBranch?: string; commitSha?: string; title?: string };
   workdir?: string;
   model?: string;
   provider?: string;
@@ -173,7 +196,7 @@ function extractTextFromJsonEvent(ev: Record<string, unknown>): string | null {
     ) {
       return item.text;
     }
-    if (Array.isArray(item.content)) {
+    if ((item.type === "message" || item.type === "agent_message") && Array.isArray(item.content)) {
       const parts = item.content
         .map((p) => {
           if (
@@ -233,28 +256,59 @@ function extractFatalErrorFromJsonEvent(
   return null;
 }
 
-function summarizeActivityFromJsonEvent(ev: Record<string, unknown>): string | null {
-  if ((ev.type === "item.completed" || ev.type === "item.started") && ev.item && typeof ev.item === "object") {
-    const item = ev.item as Record<string, unknown>;
-    const itemType = typeof item.type === "string" ? item.type : "";
-    if (itemType === "command_execution" && typeof item.command === "string") {
-      return `[cmd] ${item.command.trim().slice(0, 140)}`;
-    }
-    if (itemType === "file_change" && Array.isArray(item.changes)) {
-      const paths = item.changes
-        .map((c) => (c && typeof c === "object" && typeof (c as { path?: unknown }).path === "string" ? (c as { path: string }).path : ""))
-        .filter(Boolean)
-        .slice(0, 4);
-      if (paths.length) return `[edit] ${paths.join(", ")}`;
-    }
-    if (itemType === "reasoning" && typeof item.text === "string" && item.text.trim()) {
-      return `[think] ${item.text.trim().slice(0, 140)}`;
-    }
-    if ((itemType === "agent_message" || itemType === "message") && typeof item.text === "string" && item.text.trim()) {
-      return `[msg] ${item.text.trim().slice(0, 140)}`;
-    }
-  }
-  return null;
+export function classifyCodexError(message: string, flags: {
+  cancelled?: boolean; timedOut?: boolean; cliUnavailable?: boolean; incomplete?: boolean;
+}): TaskErrorMeta {
+  const meta = (errorCode: TaskErrorMeta["errorCode"], retryable: boolean, resumable: boolean, suggestedAction: string) =>
+    ({ errorCode, retryable, resumable, suggestedAction, message });
+  if (flags.cancelled) return meta("CANCELLED", false, true, "确认后继续会话");
+  if (flags.timedOut) return meta("TIMED_OUT", true, true, "增加超时后继续会话");
+  if (flags.cliUnavailable || /未找到本地 Codex CLI|spawn .*ENOENT|codex: command not found/i.test(message)) return meta("CLI_UNAVAILABLE", false, false, "检查 Codex CLI 安装和路径");
+  if (flags.incomplete) return meta("INCOMPLETE_OUTPUT", true, true, "继续会话补全交付");
+  if (/401|unauthorized|authentication|invalid.api.key|not logged in|登录|认证失败/i.test(message)) return meta("AUTH_FAILED", false, false, "检查登录和接口凭证");
+  if (/429|rate.limit|too many requests|quota|usage limit/i.test(message)) return meta("RATE_LIMITED", true, true, "等待额度恢复后重试");
+  if (/reasoning.effort|unsupported effort/i.test(message)) return meta("EFFORT_UNSUPPORTED", false, true, "调整推理强度");
+  if (/model.*(not.found|does not exist|not supported|unavailable)|unknown model|unsupported model/i.test(message)) return meta("MODEL_NOT_FOUND", false, true, "选择可用模型");
+  if (/schema|response_format/i.test(message)) return meta("SCHEMA_FAILED", true, true, "检查结构化交付格式");
+  if (/sandbox|permission denied|read.only file|access denied|权限不足/i.test(message)) return meta("SANDBOX_DENIED", false, true, "检查沙箱和目录权限");
+  if (/session.*(busy|locked|conflict|in use|running)|会话.*(占用|冲突|运行)/i.test(message)) return meta("SESSION_CONFLICT", true, true, "等待原会话结束或分叉");
+  if (/tracking.lost|失去跟踪|跟踪丢失/i.test(message)) return meta("TRACKING_LOST", false, true, "检查进程和会话状态");
+  if (/network|reconnecting|connection|ECONN|ENOTFOUND|ETIMEDOUT|timed out|stream disconnected|fetch failed|50[234]/i.test(message)) return meta("NETWORK_ERROR", true, true, "检查网络后重试");
+  return meta("UNKNOWN", false, false, "检查错误日志");
+}
+
+const textSchema = { type: "string" };
+const listSchema = { type: "array", items: textSchema };
+const strictObject = (properties: Record<string, unknown>) => ({
+  type: "object", properties, required: Object.keys(properties), additionalProperties: false,
+});
+const handoffSchema = strictObject({
+  outcome: textSchema, summary: textSchema, changed_files: listSchema,
+  checks: { type: "array", items: strictObject({ name: textSchema, status: textSchema, detail: textSchema }) },
+  unverified: listSchema, risks: listSchema, needs_decision: listSchema, next_step: textSchema,
+});
+
+function parseHandoff(output: string): TaskHandoff | undefined {
+  if (!output.trimStart().startsWith("{")) return;
+  try {
+    const data = JSON.parse(output);
+    const { outcome, summary, changed_files: changedFiles, checks, unverified, risks, needs_decision: needsDecision, next_step: nextStep } = data;
+    if (typeof outcome !== "string" || typeof summary !== "string" || (nextStep != null && typeof nextStep !== "string")) return;
+    if (![changedFiles, unverified, risks, needsDecision].every(list => Array.isArray(list) && list.every(value => typeof value === "string"))) return;
+    if (!Array.isArray(checks) || !checks.every(check => typeof check?.name === "string" && typeof check.status === "string" && (check.detail === undefined || typeof check.detail === "string"))) return;
+    return { outcome, summary, changedFiles, checks, unverified, risks, needsDecision, nextStep: nextStep ?? undefined };
+  } catch { return; }
+}
+
+function buildPrompt(options: RunCodexOptions): string {
+  const lines = [
+    options.ownedFiles?.length && `仅允许修改：${options.ownedFiles.join("、")}`,
+    options.forbiddenFiles?.length && `禁止修改：${options.forbiddenFiles.join("、")}`,
+    options.acceptanceCriteria?.length && `验收条件：${options.acceptanceCriteria.join("；")}`,
+    options.validation && `验证策略：${options.validation}`,
+    options.validationCommand && `验证命令：${options.validationCommand}`,
+  ].filter(Boolean);
+  return lines.length ? `【任务约束】\n${lines.join("\n")}\n\n${options.prompt}` : options.prompt;
 }
 
 function appendCustomEndpointConfigArgs(
@@ -285,11 +339,24 @@ export async function executeCodexTask(
   launchSpec: CodexLaunchSpec,
   options: RunCodexOptions,
 ): Promise<RunCodexResult> {
+  const preset = options.presetId ? store.findPreset(options.presetId) : undefined;
+  if (preset) {
+    options = {
+      ...options, mode: options.mode ?? preset.mode, model: options.model ?? preset.model ?? undefined,
+      provider: options.provider ?? preset.provider ?? undefined,
+      reasoningEffort: options.reasoningEffort ?? preset.reasoningEffort ?? undefined,
+      sandbox: options.sandbox ?? preset.sandbox, timeoutSec: options.timeoutSec ?? preset.timeoutSec,
+      validation: options.validation ?? preset.validation, ephemeral: options.ephemeral ?? preset.ephemeral,
+      useOutputSchema: options.useOutputSchema ?? preset.useOutputSchema, profile: options.profile ?? preset.cliProfile,
+    };
+  }
+  const taskKind = options.taskKind ?? (options.resumeSessionId !== undefined ? "resume" : "run");
+  const isResume = taskKind === "resume";
+  const hasParent = isResume || taskKind === "fork";
   const parentSessionId = options.resumeSessionId?.trim();
-  const isResume = options.resumeSessionId !== undefined;
   let targetCodexSessionId: string | undefined;
   let previousTask: SubagentTask | undefined;
-  if (isResume) {
+  if (hasParent) {
     if (!parentSessionId || parentSessionId.startsWith("-")) {
       throw new Error("会话 ID 不能为空或以 '-' 开头");
     }
@@ -304,14 +371,18 @@ export async function executeCodexTask(
     }
   }
 
-  const sandbox = isResume
-    ? previousTask?.sandbox ?? "read-only"
-    : options.sandbox ?? "workspace-write";
+  const sandbox = taskKind === "review" ? "read-only" : options.sandbox ?? previousTask?.sandbox ?? (hasParent ? "read-only" : "workspace-write");
   if (sandbox !== "read-only" && sandbox !== "workspace-write") {
     throw new Error("沙箱策略只允许 read-only 或 workspace-write");
   }
-  const workdir = options.workdir ?? (isResume ? previousTask?.workdir ?? process.cwd() : "");
+  const workdir = options.workdir ?? (hasParent ? previousTask?.workdir ?? process.cwd() : "");
   const resolvedWorkdir = resolveWorkdir(workdir);
+  const addDirs = options.addDirs?.map(resolveWorkdir);
+  for (const image of options.images ?? []) {
+    if (!path.isAbsolute(image) || !fs.existsSync(image)) throw new Error(`图片必须是存在的绝对路径：${image}`);
+    const stat = fs.statSync(image);
+    if (!stat.isFile() || stat.size > 20 * 1024 * 1024) throw new Error(`图片必须为不超过 20 MB 的文件：${image}`);
+  }
 
   const override = store.readOverride();
   const requestedModel = options.model?.trim();
@@ -321,7 +392,7 @@ export async function executeCodexTask(
   const inheritProvider = requestedProvider === "inherit";
   const inheritEffort = requestedEffort === "inherit";
 
-  if (isResume && previousTask) {
+  if (hasParent && previousTask) {
     const missingProvider = !requestedProvider && (!previousTask.providerId || previousTask.providerExplicit === undefined);
     const missingModel = !requestedModel && previousTask.modelExplicit === undefined;
     const missingEffort = !requestedEffort && previousTask.effortExplicit === undefined;
@@ -353,7 +424,7 @@ export async function executeCodexTask(
     const providerInfo = providers.find((provider) => provider.id === cliProviderId);
     const isDeletedCustom = override.deletedEndpointIds.includes(cliProviderId);
     if (!customEndpoint) {
-      if (isResume && previousTask && !requestedProvider) {
+      if (hasParent && previousTask && !requestedProvider) {
         const source = previousTask.providerSource;
         if (source === "panel" || (isDeletedCustom && source !== "codex" && source !== "builtin")) {
           throw new Error(`原任务使用的自定义接口（${cliProviderId}）已删除，请在 codex_resume 中显式传入 provider 参数指定新接口`);
@@ -378,10 +449,24 @@ export async function executeCodexTask(
   ];
   const taskId = generateTaskId();
   const startedAtMs = Date.now();
+  const effectiveEffort = shouldPassEffort ? cliEffort : store.readCodexToml().codexDefault.reasoningEffort;
+  const defaultTimeout = /^(xhigh|ultra|max)$/i.test(effectiveEffort ?? "") ? 900 : 600;
+  let timeoutSec = Math.min(3600, Math.max(30, options.timeoutSec ?? defaultTimeout));
+  const mode = options.mode ?? (taskKind === "review" ? "review" : "free");
+  const useOutputSchema = options.useOutputSchema === true && (mode === "implement" || mode === "review");
+  const exclusiveSessionId = isResume ? targetCodexSessionId : undefined;
   const task: SubagentTask = {
     taskId,
     instanceId: store.instanceId,
-    codexSessionId: targetCodexSessionId,
+    codexSessionId: exclusiveSessionId,
+    taskKind, mode, title: options.title ?? options.reviewTarget?.title, groupId: options.groupId,
+    presetId: options.presetId, profile: options.profile, worktree: options.worktree,
+    ephemeral: options.ephemeral, useOutputSchema, addDirs, images: options.images,
+    ownedFiles: options.ownedFiles, forbiddenFiles: options.forbiddenFiles,
+    acceptanceCriteria: options.acceptanceCriteria, validation: options.validation,
+    validationCommand: options.validationCommand, requestId: options.requestId,
+    timeoutSec, timeoutAt: new Date(startedAtMs + timeoutSec * 1000).toISOString(),
+    lastEventSeq: 0, reconnectCount: 0, observedFiles: [], reviewStatus: "unreviewed",
     status: "running",
     model: shouldPassModel ? cliModel : INHERIT_LABEL,
     provider: shouldPassProvider ? (customEndpoint?.name ?? cliProviderId) : INHERIT_LABEL,
@@ -393,7 +478,9 @@ export async function executeCodexTask(
     effortExplicit: shouldPassEffort,
     isResume,
     sandbox,
-    parentSessionId,
+    parentSessionId: targetCodexSessionId,
+    parentTaskId: previousTask?.taskId,
+    rootTaskId: previousTask?.rootTaskId ?? previousTask?.taskId ?? taskId,
     workdir: resolvedWorkdir,
     promptPreview: scrubSecrets(options.prompt.trim(), launchSecrets).slice(0, 220),
     startedAt: new Date(startedAtMs).toISOString(),
@@ -419,6 +506,8 @@ export async function executeCodexTask(
     if (Object.keys(patch).length) legacyMigrationPatch = { taskId: previousTask.taskId, patch };
   }
 
+  let timedOut = false;
+  let cancelReason: string | undefined;
   const finish = (
     output: string,
     stderr: string,
@@ -429,18 +518,42 @@ export async function executeCodexTask(
     const safeOutput = scrubSecrets(output, secrets);
     const safeStderr = scrubSecrets(stderr, secrets);
     const ok = error === undefined && code === 0;
-    task.status = ok ? "completed" : "failed";
+    task.status = ok ? "completed" : cancelReason ? "cancelled" : timedOut ? "timed_out" : "failed";
+    task.currentCommand = undefined;
+    task.currentCommandStartedAt = undefined;
     task.finishedAt = new Date().toISOString();
     task.durationSec = Number(((Date.now() - startedAtMs) / 1000).toFixed(1));
     task.exitCode = code;
-    task.summary = safeOutput ? safeOutput.slice(0, 600) : undefined;
-    if (!ok) task.error = error ?? (safeStderr.slice(-600) || "Codex 退出码: " + code);
+    task.handoff = parseHandoff(safeOutput);
+    task.summary = task.handoff?.summary ?? (safeOutput ? safeOutput.slice(0, 600) : undefined);
+    if (!ok) {
+      task.error = scrubSecrets(error ?? (safeStderr.slice(-600) || "Codex 退出码: " + code), secrets);
+      const meta = classifyCodexError(task.error, {
+        cancelled: !!cancelReason, timedOut, cliUnavailable: !launchSpec.available || code === -1,
+        incomplete: code === 0 && task.error.includes("未收到 turn.completed"),
+      });
+      task.errorCode = meta.errorCode;
+      task.retryable = meta.retryable;
+      task.resumable = meta.resumable && !!task.codexSessionId && !task.ephemeral;
+      task.suggestedAction = meta.suggestedAction;
+      if (cancelReason || timedOut) task.terminationReason = task.error;
+    } else {
+      if (task.observedFiles?.length || task.handoff?.changedFiles.length) task.reviewStatus = "pending";
+      if (!task.ephemeral && (sandbox === "workspace-write" || mode === "implement" || mode === "review" || taskKind === "review")) {
+        task.scopeCheck = inspectWorkspaceAndScope({
+          workdir: task.worktreePath ?? resolvedWorkdir, ownedFiles: task.ownedFiles, forbiddenFiles: task.forbiddenFiles,
+          observedFiles: task.observedFiles, handoffChangedFiles: task.handoff?.changedFiles,
+        });
+        task.observedFiles = task.scopeCheck.observedFiles;
+        store.writeTaskArtifacts(taskId, task.handoff, task.scopeCheck, launchSecrets);
+      }
+    }
     store.finishTask(task, output, secrets);
     return { ok, task: store.sanitizeTask(task, secrets), output: safeOutput, stderr: safeStderr, exitCode: code };
   };
 
   if (!launchSpec.available) {
-    store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover, legacyMigrationPatch);
+    store.registerTaskStart(task, launchSecrets, exclusiveSessionId, options.allowTakeover, legacyMigrationPatch);
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets));
     const error = "未找到本地 Codex CLI (" + launchSpec.displayHint + ")";
     return finish("", error, -1, error);
@@ -477,37 +590,53 @@ export async function executeCodexTask(
     }
   };
 
-  if (isResume && targetCodexSessionId) {
-    args.push("resume");
-    args.push("--json");
-    if (options.skipGitRepoCheck !== false) {
-      args.push("--skip-git-repo-check");
-    }
-    args.push("-c", "sandbox_mode=" + escapeTomlString(sandbox));
-    appendModelAndProviderFlags();
-    args.push("-o", lastMessageFile);
-    args.push(targetCodexSessionId);
-    args.push("-");
+  if (taskKind !== "run") args.push(taskKind);
+  args.push("--json");
+  if (options.skipGitRepoCheck !== false) args.push("--skip-git-repo-check");
+  if (taskKind === "run") {
+    args.push("-C", resolvedWorkdir, "-s", sandbox);
+    if (options.profile) args.push("-p", options.profile);
   } else {
-    args.push("--json");
-    if (options.skipGitRepoCheck !== false) {
-      args.push("--skip-git-repo-check");
-    }
-    args.push("-C", resolvedWorkdir);
-    args.push("-s", sandbox);
-    appendModelAndProviderFlags();
-    args.push("-o", lastMessageFile);
-    args.push("-");
+    args.push("-c", "sandbox_mode=" + escapeTomlString(sandbox));
   }
-
-  const timeoutMs = Math.max(30, options.timeoutSec ?? 600) * 1000;
-  store.registerTaskStart(task, launchSecrets, targetCodexSessionId, options.allowTakeover, legacyMigrationPatch);
+  const target = options.reviewTarget;
+  if (taskKind === "review") {
+    if (target?.kind === "uncommitted") args.push("--uncommitted");
+    if (target?.kind === "base" || target?.kind === "commit") {
+      const value = (target.kind === "base" ? target.baseBranch : target.commitSha)?.trim();
+      if (!value || value.startsWith("-")) throw new Error("审查目标缺少有效的分支或提交 ID");
+      args.push(`--${target.kind}`, value);
+    }
+    if (target?.title) args.push("--title", target.title);
+  }
+  if (options.worktree) args.push("--worktree");
+  if (options.ephemeral) args.push("--ephemeral");
+  if (taskKind === "run") for (const dir of addDirs ?? []) args.push("--add-dir", dir);
+  if (taskKind !== "review") for (const image of options.images ?? []) args.push("-i", image);
+  const schemaFile = useOutputSchema ? path.join(os.tmpdir(), `gpt-codex-schema-${taskId}.json`) : undefined;
+  if (schemaFile) args.push("--output-schema", schemaFile);
+  appendModelAndProviderFlags();
+  args.push("-o", lastMessageFile);
+  if (targetCodexSessionId) args.push(targetCodexSessionId);
+  const sendPrompt = taskKind !== "review" || !!options.prompt.trim();
+  if (sendPrompt) args.push("-");
+  store.registerTaskStart(task, launchSecrets, exclusiveSessionId, options.allowTakeover, legacyMigrationPatch);
 
   return await new Promise<RunCodexResult>((resolve, reject) => {
     const launchError = (error: unknown) => "启动 Codex 进程失败: " +
       (error instanceof Error ? error.message : String(error));
     let child: ChildProcessWithoutNullStreams;
+    let schemaCreated = false;
+    const cleanupSchema = () => {
+      if (schemaCreated && schemaFile) {
+        try { fs.unlinkSync(schemaFile); } catch {}
+      }
+    };
     try {
+      if (schemaFile) {
+        fs.writeFileSync(schemaFile, JSON.stringify(handoffSchema), { flag: "wx", mode: 0o600 });
+        schemaCreated = true;
+      }
       child = spawn(launchSpec.command, args, {
         cwd: resolvedWorkdir,
         shell: false,
@@ -517,6 +646,7 @@ export async function executeCodexTask(
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (error) {
+      cleanupSchema();
       options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets));
       const message = launchError(error);
       resolve(finish("", message, -1, message));
@@ -530,9 +660,6 @@ export async function executeCodexTask(
     let sawTurnCompleted = false;
     const agentMessages: string[] = [];
     const jsonErrors: string[] = [];
-    const recentActivity: string[] = [];
-    let timedOut = false;
-    let cancelReason: string | undefined;
     let settled = false;
     let terminating = false;
     let groupTermination: Promise<void> | undefined;
@@ -575,55 +702,160 @@ export async function executeCodexTask(
       }
     };
 
+    let seq = 0;
+    const events: TaskEvent[] = [];
+    const commandStartMap = new Map<string, { time: number; command: string }>();
+    const observedFilesSet = new Set<string>();
+    const eventWaiters = new Set<() => void>();
+    const clean = (text: string) => scrubSecrets(text, launchSecrets);
+    const emit = (entry: Omit<TaskEvent, "taskId" | "seq" | "timestamp">) => {
+      const timestamp = new Date().toISOString();
+      const event: TaskEvent = {
+        ...entry, taskId, timestamp, seq: ++seq, summary: clean(entry.summary).slice(0, 600),
+        itemId: entry.itemId && clean(entry.itemId), paths: entry.paths?.map(clean),
+      };
+      task.lastEventAt = timestamp;
+      task.lastEventSeq = seq;
+      if (event.itemId && (event.kind === "command" || event.kind === "edit")) {
+        const index = events.findIndex(old => old.kind === event.kind && old.itemId === event.itemId);
+        if (index >= 0) events.splice(index, 1);
+      }
+      events.push(event);
+      if (events.length > 80) events.shift();
+      if (!task.ephemeral && !(event.kind === "command" && event.phase === "started" && event.itemId)) {
+        store.appendTaskEvent(taskId, event, launchSecrets);
+      }
+      for (const wake of eventWaiters) wake();
+    };
+    const scheduleTimeout = () => setTimeout(() => {
+      if (settled || terminating || child.exitCode !== null || child.signalCode !== null) return;
+      timedOut = true;
+      task.cancelledBy = "timeout";
+      terminateTree();
+    }, Math.max(0, startedAtMs + timeoutSec * 1000 - Date.now()));
+    let timer = scheduleTimeout();
     options.onTaskStarted?.(store.sanitizeTask(task, launchSecrets), {
-      cancel: (reason?: string) => {
-        if (settled || child.pid === undefined) return false;
+      cancel: (reason, cancelledBy = "user") => {
+        if (settled || timedOut || child.pid === undefined) return false;
         if (cancelReason) return true;
-        if (!terminating && (child.exitCode !== null || child.signalCode !== null)) return false;
-        cancelReason = reason?.trim() || "已被中途叫停以便纠偏";
+        if (child.exitCode !== null || child.signalCode !== null) return false;
+        clearTimeout(timer);
+        cancelReason = clean(reason?.trim() || "已被中途叫停以便纠偏");
+        task.status = "cancelling";
+        task.cancelledBy = cancelledBy;
+        task.terminationReason = cancelReason;
         terminateTree();
+        emit({ kind: "system", summary: cancelReason });
         return true;
       },
-      getRecentActivity: () => [...recentActivity],
+      extendTimeout: extraSec => {
+        if (settled || terminating || child.exitCode !== null || child.signalCode !== null ||
+          !Number.isFinite(extraSec) || extraSec <= 0 || timeoutSec >= 3600) return { ok: false };
+        timeoutSec = Math.min(3600, timeoutSec + extraSec);
+        task.timeoutSec = timeoutSec;
+        task.timeoutAt = new Date(startedAtMs + timeoutSec * 1000).toISOString();
+        clearTimeout(timer);
+        timer = scheduleTimeout();
+        emit({ kind: "system", summary: `任务超时已延长至 ${timeoutSec} 秒` });
+        store.upsertTask(task, launchSecrets);
+        return { ok: true, timeoutSec, timeoutAt: task.timeoutAt };
+      },
+      getRecentActivity: () => events.slice(-8).map(event => event.summary),
+      getRecentEvents: (sinceSeq = 0) => structuredClone(events.filter(event => event.seq > sinceSeq)),
+      getLiveSnapshot: () => structuredClone(store.sanitizeTask({ ...task, recentEvents: events }, launchSecrets)),
+      waitForNextEvent: (sinceSeq, timeoutMs) => new Promise<boolean>(done => {
+        if (seq > sinceSeq || settled || timeoutMs <= 0) return done(seq > sinceSeq);
+        const wake = () => {
+          if (!settled && seq <= sinceSeq) return;
+          clearTimeout(waitTimer);
+          eventWaiters.delete(wake);
+          done(seq > sinceSeq);
+        };
+        const waitTimer = setTimeout(() => {
+          eventWaiters.delete(wake);
+          done(false);
+        }, timeoutMs);
+        eventWaiters.add(wake);
+      }),
     });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateTree();
-    }, timeoutMs);
-
+    const reconnect = (message: string) => {
+      task.reconnectCount = (task.reconnectCount ?? 0) + 1;
+      emit({ kind: "system", summary: message });
+    };
     const handleLine = (line: string) => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      try {
-        const ev = JSON.parse(trimmed) as Record<string, unknown>;
-        if (ev.type === "turn.completed") sawTurnCompleted = true;
-        const sid = extractSessionIdFromJsonEvent(ev);
-        if (sid && task.codexSessionId !== sid) {
-          task.codexSessionId = sid;
-          store.upsertTask(task, launchSecrets);
+      let ev: Record<string, unknown>;
+      try { ev = JSON.parse(trimmed); } catch {
+        if (/^Reconnecting\.\.\./i.test(trimmed)) reconnect(trimmed);
+        else rawStdout = (rawStdout + trimmed + "\n").slice(-MAX_TAIL);
+        return;
+      }
+      if (!ev || typeof ev !== "object") return;
+      task.lastEventAt = new Date().toISOString();
+      const item = ev.item as Record<string, unknown> | undefined;
+      if (item?.type === "reasoning" || ev.type === "reasoning") return;
+      const sid = extractSessionIdFromJsonEvent(ev);
+      if (sid && task.codexSessionId !== sid) {
+        task.codexSessionId = sid;
+        store.upsertTask(task, launchSecrets);
+      }
+      if (typeof ev.message === "string" && /^Reconnecting\.\.\./i.test(ev.message.trim())) {
+        reconnect(ev.message);
+        return;
+      }
+      if (ev.type === "turn.completed") {
+        sawTurnCompleted = true;
+        if (ev.usage && typeof ev.usage === "object") {
+          const usage = ev.usage as Record<string, number>;
+          const inputTokens = usage.input_tokens ?? 0;
+          const outputTokens = usage.output_tokens ?? 0;
+          task.usage = { inputTokens, cachedInputTokens: usage.cached_input_tokens ?? 0, outputTokens, totalTokens: inputTokens + outputTokens };
+          emit({ kind: "usage", summary: `输入 ${inputTokens}，缓存 ${task.usage.cachedInputTokens}，输出 ${outputTokens}` });
         }
-        const activity = summarizeActivityFromJsonEvent(ev);
-        if (activity) {
-          recentActivity.push(scrubSecrets(activity, launchSecrets));
-          if (recentActivity.length > 8) recentActivity.shift();
+      }
+      const itemId = typeof item?.id === "string" ? item.id : undefined;
+      const started = ev.type === "item.started";
+      if (item && (started || ev.type === "item.completed")) {
+        if (item.type === "command_execution") {
+          const previous = itemId ? commandStartMap.get(itemId) : undefined;
+          const command = typeof item.command === "string" ? clean(item.command) : previous?.command ?? "命令";
+          const exitCode = typeof item.exit_code === "number" ? item.exit_code : undefined;
+          if (started && itemId) commandStartMap.set(itemId, { time: Date.now(), command });
+          if (!started && itemId) commandStartMap.delete(itemId);
+          const active = [...commandStartMap.values()].at(-1);
+          task.currentCommand = active?.command;
+          task.currentCommandStartedAt = active && new Date(active.time).toISOString();
+          emit({ kind: "command", itemId, summary: `[cmd] ${command}`, exitCode,
+            phase: started ? "started" : exitCode || item.status === "failed" ? "failed" : "completed",
+            durationMs: previous && Date.now() - previous.time });
+        } else if (item.type === "file_change" && Array.isArray(item.changes)) {
+          const paths: string[] = [];
+          for (const change of item.changes) {
+            if (typeof change?.path !== "string" || !change.path) continue;
+            paths.push(change.path);
+            observedFilesSet.add(change.path);
+          }
+          task.observedFiles = [...observedFilesSet];
+          if (paths.length) emit({ kind: "edit", itemId, paths, summary: `[edit] ${paths.join(", ")}`,
+            phase: started ? "started" : item.status === "failed" ? "failed" : "completed" });
         }
-        const msg = extractTextFromJsonEvent(ev);
-        if (msg) {
-          agentMessages.push(msg);
-        }
-        const err = extractFatalErrorFromJsonEvent(ev);
-        if (err) {
-          jsonErrors.push(err);
-        }
-      } catch {
-        // Non-JSON diagnostic line; keep in rawStdout
+      }
+      const message = extractTextFromJsonEvent(ev);
+      if (message) {
+        agentMessages.push(message);
+        emit({ kind: "message", itemId, summary: `[msg] ${message}` });
+      }
+      const error = extractFatalErrorFromJsonEvent(ev);
+      if (error) {
+        jsonErrors.push(error);
+        emit({ kind: "error", phase: "failed", summary: error });
       }
     };
 
     child.stdout.setEncoding("utf8").on("data", (text: string) => {
       if (settled) return;
-      rawStdout = (rawStdout + text).slice(-MAX_TAIL);
       stdoutBuf += text;
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
@@ -632,31 +864,40 @@ export async function executeCodexTask(
       }
     });
 
+    let stderrBuf = "";
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
-      if (!settled) rawStderr = (rawStderr + text).slice(-MAX_TAIL);
+      if (settled) return;
+      rawStderr = (rawStderr + text).slice(-MAX_TAIL);
+      const lines = (stderrBuf + text).split(/\r?\n/);
+      stderrBuf = (lines.pop() ?? "").slice(-MAX_TAIL);
+      for (const line of lines) if (/^Reconnecting\.\.\./i.test(line.trim())) reconnect(line);
     });
 
     const settle = (code: number | null, processError?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSchema();
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
+      if (/^Reconnecting\.\.\./i.test(stderrBuf.trim())) reconnect(stderrBuf);
+      for (const wake of eventWaiters) wake();
 
       let lastMessage = "";
       try {
         lastMessage = fs.readFileSync(lastMessageFile, "utf8").trim();
         fs.unlinkSync(lastMessageFile);
       } catch {}
-      const output = lastMessage || agentMessages.join("\n\n").trim();
+      const output = lastMessage || (useOutputSchema ? agentMessages.at(-1) : agentMessages.join("\n\n"))?.trim() || "";
       const stderr = rawStderr.trim() || processError || (code !== 0 ? rawStdout.trim() : "");
       let error = cancelReason
         ? cancelReason
         : timedOut
-          ? "任务超时（超过 " + Math.round(timeoutMs / 1000) + " 秒）"
+          ? "任务超时（超过 " + timeoutSec + " 秒）"
           : processError ?? (jsonErrors.join("; ") || undefined);
       if (code === 0 && error === undefined && !sawTurnCompleted) {
         error = "Codex 进程已退出但结果不完整（未收到 turn.completed 完成事件）";
       }
+      if (code === 0 && !error && useOutputSchema && !parseHandoff(output)) error = "JSON Schema 交付格式无效";
       try {
         resolve(finish(output, stderr, code, error));
       } catch (error) {
@@ -675,6 +916,8 @@ export async function executeCodexTask(
     });
     child.stdin.on("error", () => {});
 
-    child.stdin.end(options.prompt.endsWith("\n") ? options.prompt : options.prompt + "\n");
+    const prompt = buildPrompt(options);
+    if (sendPrompt) child.stdin.end(prompt.endsWith("\n") ? prompt : prompt + "\n");
+    else child.stdin.end();
   });
 }

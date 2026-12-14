@@ -4,7 +4,7 @@
 
 | 插件 | 最新版本 | 封装 CLI | 侧边栏面板主题 | MCP 工具 |
 |---|---|---|---|---|
-| [`gpt-codex-subagent`](./gpt-codex-subagent) | **v1.3.5** | `@openai/codex` | 蓝绿主题（GPT 子代理） | `open_gpt_panel`, `codex_run`, `codex_resume`, `codex_wait`, `codex_cancel`, `codex_status` |
+| [`gpt-codex-subagent`](./gpt-codex-subagent) | **v2.0.0** | `@openai/codex` | 蓝绿主题（GPT 子代理工作台） | `open_gpt_panel`, `codex_run`, `codex_resume`, `codex_fork`, `codex_review`, `codex_wait`, `codex_cancel`, `codex_status`, `codex_result` |
 | [`claude-code-subagent`](./claude-code-subagent) | **v1.1.4** | `@anthropic-ai/claude-code` | 暖陶土主题（Claude Code 子代理） | `open_claude_panel`, `claude_run`, `claude_resume`, `claude_wait`, `claude_cancel`, `claude_status` |
 
 > **零依赖开箱即用**：两款插件的 `dist/server.mjs` 与 `dist/panel.html` 均为自包含单文件产物（源码 `scripts/build.mjs` 一致可重建），直接安装无需 `npm install`。
@@ -12,6 +12,10 @@
 ## 核心亮点
 
 - **双独立 MCP Server，原生并发互不阻塞**：两个插件各自运行独立进程，配合 `wait_sec: 0` 秒发启动 + `*_wait` 轮询，可同时派发多路 Codex 与 Claude Code 编码任务。
+- **GPT 子代理工作台（`v2.0.0` 重大升级）**：
+  - **任务优先 4-Tab 响应式工作台**：提供「任务」「会话树」「模型与预设」「接口设置」四视图，支持任务组折叠、结构化活动时间线、完整输出查看器、面板直接叫停 / +5 分钟续期 / 一键纠偏（取消并自动续接）/ 续接 / 分叉 / 换模型重试与独立验收标记；
+  - **新版 Codex CLI 能力全量接入**：新增 `codex_fork`（会话分叉）、`codex_review`（只读代码审查）、`--image` 多模态识图、`--worktree` 隔离并行、`--add-dir` 跨目录、`--profile` 与 6 大内置场景预设、`--ephemeral` 无痕模式与按需 `--output-schema` 结构化交付；
+  - **主代理批量编排与范围护栏**：`codex_wait` 支持批量 `task_ids` + `until: "any" | "all" | "attention" | "change"` + `since_seq` 增量游标 + 运行中 `extend_timeout_sec` 动态续期；支持 `owned_files` / `forbidden_files` 冲突预警、Git 只读改动核验、`codex_result` 分级读取全文及 `/models` + `/responses` 双阶段接口体检。
 - **侧边栏实时配置与监控面板**：
   - 实时切换模型、接口提供商、推理强度 / 权限模式，支持按接口 `/models` 自动拉取模型列表；
   - 支持环境变量名模式（`apiKeyEnv`），不在配置文件落盘明文 Key；
@@ -35,7 +39,7 @@
 ### 方式一：直接下载 Release 压缩包（推荐，零依赖）
 
 从 [GitHub Releases](https://github.com/ZH-Meow/antigravity-subagent-plugins/releases) 下载：
-- 单个插件包：`gpt-codex-subagent-v1.3.5.zip` / `claude-code-subagent-v1.1.4.zip`
+- 单个插件包：`gpt-codex-subagent-v2.0.0.zip` / `claude-code-subagent-v1.1.4.zip`
 - 合集包：`antigravity-subagent-plugins-pack.zip`
 
 解压后执行：
@@ -68,4 +72,4 @@ agy plugin validate . --strict --json
 
 ## 更新日志
 
-完整的 7 轮迭代修复与演进记录请查看 [CHANGELOG.md](./CHANGELOG.md)。
+完整的 8 轮迭代升级与演进记录请查看 [CHANGELOG.md](./CHANGELOG.md)。
